@@ -1,0 +1,22 @@
+[
+  {
+    "id": 1081,
+    "number": 81,
+    "title": "Sandbox greeting",
+    "state": "open",
+    "body": "Parent: #80\n\nThe sandbox greets.\n\n## Done when\n\n- [ ] it works (`scripts/wave.py:1`) — owner: implementer\n\n## Handoff\n\n```bash\ngit worktree add -b feat/81-greet ../r-81 origin/main\n```\n",
+    "labels": [],
+    "html_url": "https://github.com/o/r/issues/81",
+    "repository_url": "https://api.github.com/repos/o/r"
+  },
+  {
+    "id": 1082,
+    "number": 82,
+    "title": "Sandbox farewell",
+    "state": "open",
+    "body": "Parent: #80\n\nThe sandbox says goodbye.\n\n## Done when\n\n- [ ] it works (`scripts/wave.py:2`) — owner: implementer\n\n## Handoff\n\n```bash\ngit worktree add -b feat/82-farewell ../r-82 origin/main\n```\n",
+    "labels": [],
+    "html_url": "https://github.com/o/r/issues/82",
+    "repository_url": "https://api.github.com/repos/o/r"
+  }
+]

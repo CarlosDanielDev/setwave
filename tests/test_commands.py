@@ -387,6 +387,65 @@ class TypedLint(unittest.TestCase):
             self.assertEqual(wave.lint_body(body, n, None), [], f"{k}.md")
 
 
+class EpicLint(unittest.TestCase):
+    """#146: the contract reads what the body is, not just its labels — a parent with sub-issues (an
+    epic) is never dispatched, so it owes no `## Handoff`, no branch line and no `Parent:`; a body with
+    no parent owes no `Parent:` either, a nested leaf still does; and the branch lint reads lives in the
+    `## Handoff` section alone, so lint output quoted in a reproduction is never taken for the branch."""
+
+    EPIC = ("An epic that drives three leaves.\n\n## Done when\n\n"
+            "- [ ] the greet leaf lands (`scripts/wave.py:1`) — owner: implementer\n"
+            "- [ ] the farewell leaf lands (`scripts/wave.py:3`) — owner: implementer\n")
+
+    QUOTED = ("Parent: none — a standalone bug.\n\n## Reprodução\n\n"
+              "1. Run `wave lint` against this issue.\n\n"
+              "   ```\n   o/r#146: [bug] templates/issue/bug.md — `Parent: #N` first line; "
+              "branch line `git worktree add -b <branch>` (will be derived from the title); "
+              "CONTRADICTION: handoff branch `<branch>` does not carry #146\n   ```\n\n"
+              "## Done when\n\n- [ ] lint prints ok (`scripts/wave.py:3596`) — owner: implementer\n\n"
+              "## Handoff\n\n```bash\ngit worktree add -b fix/146-epic-lint-contract ../setwave-146 origin/main\n```\n")
+
+    def test_an_epic_with_sub_issues_lints_clean_without_a_handoff(self):
+        p = run_wave("lint", "80")
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertIn("o/r#80: [no type] the common contract — ok", p.stdout)
+        self.assertNotIn("Handoff", p.stdout.replace("the common contract", ""))
+        self.assertNotIn("CONTRADICTION", p.stdout)
+
+    def test_a_parent_with_a_handoff_is_still_refused(self):
+        missing = wave.lint_body(self.EPIC + "\n## Handoff\n\n"
+                                 "```bash\ngit worktree add -b feat/80-x ../r-80 origin/main\n```\n",
+                                 80, None, sub_issues=2)
+        self.assertTrue(any("a parent with a Handoff block" in m for m in missing), missing)
+
+    def test_a_standalone_body_is_not_charged_a_parent_but_a_nested_leaf_is(self):
+        leaf = ("A standalone chore.\n\n## Done when\n\n"
+                "- [ ] it works (`scripts/wave.py:1`) — owner: implementer\n\n"
+                "## Handoff\n\n```bash\ngit worktree add -b chore/83-x ../r-83 origin/main\n```\n")
+        self.assertFalse([m for m in wave.lint_body(leaf, 83, None) if "Parent" in m],
+                         "a body with no parent is not charged `Parent:`")
+        nested = leaf.replace("A standalone chore.", "A nested leaf.")
+        self.assertIn("`Parent: #N` first line", wave.lint_body(nested, 83, None, has_parent=True))
+
+    def test_a_nested_leaf_is_charged_a_parent_on_github(self):
+        p = run_wave("lint", "81")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("o/r#81: [bug] templates/issue/bug.md", p.stdout)
+        self.assertIn("`Parent: #N` first line", p.stdout)
+
+    def test_the_branch_is_read_from_the_handoff_section_only(self):
+        self.assertEqual(wave.lint_body(self.QUOTED, 146, "bug"), [],
+                         "the lint output quoted in the reproduction is not the issue's branch")
+
+    def test_a_quoted_worktree_line_alone_is_no_branch(self):
+        body = ("Parent: #1\n\n## Reprodução\n\n1. Run `wave lint`.\n\n"
+                "   ```\n   git worktree add -b <branch>\n   ```\n\n"
+                "## Done when\n\n- [ ] lint prints ok (`scripts/wave.py:3596`) — owner: implementer\n")
+        missing = wave.lint_body(body, 83, "bug")
+        self.assertIn("branch line `git worktree add -b <branch>` (will be derived from the title)", missing)
+        self.assertIn("## Handoff", missing)
+
+
 class MillerLint(unittest.TestCase):
     """#126: the attention gate is hard on lint — vermelho fails (exit != 0) with the split-the-issue
     message, âmbar warns with exit 0, verde prints nothing new."""

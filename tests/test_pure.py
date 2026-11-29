@@ -48,8 +48,27 @@ class ParseRef(unittest.TestCase):
 class BranchFor(unittest.TestCase):
     def test_the_handoff_line_wins(self):
         iss = {"number": 3, "title": "Anything", "labels": [],
-               "body": "```bash\ngit worktree add -b feat/3-from-body ../r-3 origin/main\n```"}
+               "body": "## Handoff\n\n```bash\ngit worktree add -b feat/3-from-body ../r-3 origin/main\n```"}
         self.assertEqual(wave.branch_for(iss), "feat/3-from-body")
+
+    def test_the_handoff_section_beats_a_quoted_worktree_line(self):
+        """#146: lint output quoted in a reproduction sits earlier in the body than the real `## Handoff`;
+        the branch dispatch and `wave prepare` derive must be the handoff's, never the quote's."""
+        iss = {"number": 146, "title": "Anything", "labels": [],
+               "body": ("## Reprodução\n\n1. Run `wave lint`.\n\n   ```\n"
+                        "   branch line `git worktree add -b <branch>` (will be derived from the title)\n   ```\n\n"
+                        "## Handoff\n\n```bash\ngit worktree add -b fix/146-epic-lint-contract ../setwave-146 origin/main\n```\n")}
+        self.assertEqual(wave.branch_for(iss), "fix/146-epic-lint-contract")
+
+    def test_a_body_token_that_is_no_git_refname_falls_through_to_the_title(self):
+        """#146 review: the token `branch_for` captures is issue text and feeds `git worktree add -b` argv;
+        a token carrying shell metacharacters (or a template placeholder like `<branch>`) is not a branch —
+        derive from the title instead of passing it on."""
+        iss = {"number": 84, "title": "Crash on save", "labels": [{"name": "bug"}],
+               "body": "## Handoff\n\n```bash\ngit worktree add -b 'chore/1-x; rm -rf /' ../r-84 origin/main\n```\n"}
+        self.assertEqual(wave.branch_for(iss), "fix/84-crash-on-save")
+        iss["body"] = "## Handoff\n\n```bash\ngit worktree add -b <branch> ../r-84 origin/main\n```\n"
+        self.assertEqual(wave.branch_for(iss), "fix/84-crash-on-save")
 
     def test_derived_from_the_title(self):
         iss = {"number": 4, "title": "Make `wave next` see blockers!", "labels": [], "body": None}
@@ -62,6 +81,42 @@ class BranchFor(unittest.TestCase):
     def test_long_titles_are_cut_without_a_trailing_dash(self):
         iss = {"number": 6, "title": "a" * 39 + " bcdef", "labels": [], "body": ""}
         self.assertEqual(wave.branch_for(iss), "feat/6-" + "a" * 39)
+
+    def test_a_body_with_no_handoff_derives_from_the_title_never_from_a_quoted_token(self):
+        """#146 round 2, the exact failure path: `wave prepare` runs before any `## Handoff` exists and
+        dispatch calls `branch_for` directly, so the whole-body fallback took the first quoted
+        `git worktree add -b` anywhere — here a token from another issue's handoff, pasted as part of
+        the reproduction, before the quoted lint output. No `## Handoff` means no declared branch:
+        derive from the title, exactly what lint promises ("will be derived from the title")."""
+        iss = {"number": 146, "title": "Lint what the body is", "labels": [],
+               "body": ("## Reprodução\n\n"
+                        "1. Paste `git worktree add -b fix/12-other ../setwave-12 origin/main` into a shell.\n"
+                        "2. Run `wave lint`. It prints:\n\n   ```\n"
+                        "   branch line `git worktree add -b <branch>` (will be derived from the title)\n"
+                        "   ```\n")}
+        self.assertEqual(wave.branch_for(iss), "feat/146-lint-what-the-body-is")
+
+
+class ParentCharge(unittest.TestCase):
+    """#146 review: the sub-issue read end (a 404) is the only way GitHub says "no parent"; any other
+    failure — auth, network, a server without the endpoint — is a read that did not happen, so lint
+    must say so instead of silently dropping the `Parent:` charge of a nested leaf."""
+
+    def test_a_parent_exists(self):
+        self.assertEqual(wave.parent_charge(True, '{"number": 1}'), (True, None))
+
+    def test_a_404_is_github_saying_no_parent(self):
+        self.assertEqual(wave.parent_charge(False, "gh: HTTP 404: Not Found (https://api.github.com)"),
+                         (False, None))
+        self.assertEqual(wave.parent_charge(False, "fake gh: no fixture x (HTTP 404)"), (False, None))
+
+    def test_any_other_failure_warns_and_stays_uncharged(self):
+        verdict = wave.parent_charge(False, "gh: HTTP 401: Bad credentials")
+        self.assertEqual(verdict[0], False)
+        self.assertIn("parent", verdict[1])
+        verdict = wave.parent_charge(False, "dial tcp: connection refused")
+        self.assertEqual(verdict[0], False)
+        self.assertIn("parent", verdict[1])
 
 
 class CodegraphQuery(unittest.TestCase):
