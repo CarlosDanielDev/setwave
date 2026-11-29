@@ -83,15 +83,22 @@ class PlanDirectoryPassesLint(unittest.TestCase):
             self.assertEqual(len(row), 4, f"4 tab-separated fields: {row}")
             self.assertTrue((PLAN / f"{row[0]}.md").exists(), f"body for key {row[0]}")
 
+    def plan_lint(self, body: str, n: int, typ: str | None, parent: str) -> list[str]:
+        """The one lint call `wave plan`'s directory check makes: a planned child (a parent in
+        index.tsv) is charged `Parent: #N`, a standalone body is not (#146)."""
+        return wave.lint_body(body, n, typ, has_parent=bool(parent))
+
     def test_every_body_lints_clean_after_fill(self):
         rows = [l.split("\t") for l in (PLAN / "index.tsv").read_text().splitlines()
                 if l.strip() and not l.startswith("#")]
         numbers = {k: 900 + i for i, (k, *_rest) in enumerate(rows)}  # provisional; `wave plan` writes the real ones
-        for k, _title, labels, _parent in rows:
+        for k, _title, labels, parent in rows:
             body = wave.fill_refs((PLAN / f"{k}.md").read_text(), numbers)
             typ = next((t for t in wave.ISSUE_TYPES if t in labels.split(",")), None)
-            missing = wave.lint_body(body, numbers[k], typ)
-            self.assertEqual(missing, [], f"{k}.md [{typ}]")
+            self.assertEqual(self.plan_lint(body, numbers[k], typ, parent), [], f"{k}.md [{typ}]")
+            if parent:  # a planned child still owes `Parent: #N`: the plan lint charges the dropped line
+                struck = self.plan_lint(body.replace(f"Parent: {parent}", "", 1), numbers[k], typ, parent)
+                self.assertIn("`Parent: #N` first line", struck, f"{k}.md without its parent line")
 
 
 class MillerAudit(unittest.TestCase):

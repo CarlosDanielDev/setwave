@@ -1103,13 +1103,14 @@ def leaves(nodes: dict[str, dict]) -> list[dict]:
 
 
 def branch_for(iss: dict) -> str:
-    # #146: the `## Handoff` section first, so lint output quoted earlier in the body (a reproduction
-    # pasting `wave lint`) is never taken for the branch; a body with no handoff section at all — the
-    # form `wave plan` writes before prepare runs — still reads the whole body. The captured token is
-    # issue text and feeds `git worktree add -b` argv, so it must look like a git refname before it is
-    # used; anything else (a quoted lint output, a template placeholder, worse) derives from the title.
-    m = BRANCH_IN_BODY.search(section(iss.get("body") or "", "## Handoff") or "") \
-        or BRANCH_IN_BODY.search(iss.get("body") or "")
+    # #146 round 2: the branch is read from the `## Handoff` section alone — the same source lint
+    # reads — never from the whole body. A body with no Handoff yet (the form `wave plan` writes
+    # before prepare runs) or a Handoff without a worktree line declares no branch: derive it from
+    # the issue number and title, exactly what lint promises ("will be derived from the title").
+    # The captured token is issue text and feeds `git worktree add -b` argv, so it must look like a
+    # git refname before it is used; anything else (a quoted lint output, a template placeholder,
+    # worse) derives from the title too.
+    m = BRANCH_IN_BODY.search(section(iss.get("body") or "", "## Handoff") or "")
     if m and REFNAME_OK.fullmatch(m.group(1)):
         return m.group(1)
     kind = "fix" if any(l["name"] == "bug" for l in iss.get("labels", [])) else "feat"
@@ -3604,6 +3605,19 @@ VISIBLE = re.compile(r"\b(tela|screens?|layout|hero|copys?|bot[ãa]o|buttons?|[�
                      r"dark mode|screenshot|preview|\bUI\b)\b", re.I)
 
 
+def parent_charge(ok: bool, out: str) -> tuple[bool, str | None]:
+    """has_parent from the sub-issue read end, with the one failure lint must name (#146 review): a 404
+    is GitHub itself saying "no parent" — `gh: HTTP 404: Not Found …`, the fake gh's `(HTTP 404)` — but
+    any other failure (auth, network, a server without the endpoint) is a read that did not happen, so
+    the `Parent:` charge of a nested leaf is dropped unheard. Returns (has_parent, warning or None)."""
+    if ok:
+        return True, None
+    if "HTTP 404" in out:
+        return False, None
+    return False, ("the parent read failed (not a 404) — a nested leaf may be missing its "
+                   "`Parent: #N` charge unheard")
+
+
 def lint_body(body: str, n: int, typ: str | None, *, title: str = "", depends_wired: bool = True,
               sub_issues: int = 0, has_parent: bool = False) -> list[str]:
     """Everything `wave lint` charges one body with: the common contract, plus the type's template when labeled.
@@ -3653,10 +3667,13 @@ def cmd_lint(default: Repo | None, a):
         iss = repo.issue(n)
         body = iss.get("body") or ""
         typ = issue_type(iss)
+        has_parent, why = parent_charge(*repo.gh_ok(["api", f"repos/{repo.slug}/issues/{n}/parent"]))
+        if why:
+            print(f"  WARNING: {why}", file=sys.stderr)
         missing = lint_body(body, n, typ, title=iss.get("title") or "",
                             depends_wired=bool(repo.blocked_by(n)) if "Depends on" in body else True,
                             sub_issues=len(repo.sub_issues(n)),
-                            has_parent=repo.parent(n) is not None)
+                            has_parent=has_parent)
         problems += bool(missing)
         where = f"[{typ}] templates/issue/{typ}.md" if typ else "[no type] the common contract"
         note = "" if typ else " (no type label — bug, story, chore, feature — its template was not charged)"
