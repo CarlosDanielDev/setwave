@@ -57,6 +57,11 @@ VERSION_LINE = re.compile(r'"version"\s*:')
 # issue, owner/name#N another repo's. A ref with no verb in front of it is a mention, not a dependency.
 DEPENDS = re.compile(r"\b(?:depends on|blocked by|needs|after)\s+((?:[\w.-]+/[\w.-]+)?)#(\d+)", re.I)
 BRANCH_IN_BODY = re.compile(r"git worktree add -b\s+(\S+)")
+# what a branch token from a body may look like before `branch_for` passes it to `git worktree add -b`:
+# letters, digits, `/`, `.`, `_`, `-`, first char alphanumeric, at most 128 chars. A conservative charset,
+# not full refname law — git still refuses a bad name (`..`, trailing `.lock`) at `worktree add` itself,
+# and the point here is the shell metacharacters a body must never carry into the argv (#146 review).
+REFNAME_OK = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9/._-]{0,127}\Z")
 CODEGRAPH_IN_BODY = re.compile(r'codegraph explore "([^"]+)"')
 REF = re.compile(r"^(?:(?P<slug>[\w.-]+/[\w.-]+))?#?(?P<n>\d+)$")
 ORIGIN = re.compile(r"[:/]([^/:]+)/([^/]+?)(?:\.git)?/?$")
@@ -1098,8 +1103,14 @@ def leaves(nodes: dict[str, dict]) -> list[dict]:
 
 
 def branch_for(iss: dict) -> str:
-    m = BRANCH_IN_BODY.search(iss.get("body") or "")
-    if m:
+    # #146: the `## Handoff` section first, so lint output quoted earlier in the body (a reproduction
+    # pasting `wave lint`) is never taken for the branch; a body with no handoff section at all — the
+    # form `wave plan` writes before prepare runs — still reads the whole body. The captured token is
+    # issue text and feeds `git worktree add -b` argv, so it must look like a git refname before it is
+    # used; anything else (a quoted lint output, a template placeholder, worse) derives from the title.
+    m = BRANCH_IN_BODY.search(section(iss.get("body") or "", "## Handoff") or "") \
+        or BRANCH_IN_BODY.search(iss.get("body") or "")
+    if m and REFNAME_OK.fullmatch(m.group(1)):
         return m.group(1)
     kind = "fix" if any(l["name"] == "bug" for l in iss.get("labels", [])) else "feat"
     slug = re.sub(r"[^a-z0-9]+", "-", iss["title"].lower()).strip("-")[:40].rstrip("-")
@@ -3593,24 +3604,31 @@ VISIBLE = re.compile(r"\b(tela|screens?|layout|hero|copys?|bot[ãa]o|buttons?|[�
                      r"dark mode|screenshot|preview|\bUI\b)\b", re.I)
 
 
-def lint_body(body: str, n: int, typ: str | None, *, title: str = "", depends_wired: bool = True, sub_issues: int = 0) -> list[str]:
+def lint_body(body: str, n: int, typ: str | None, *, title: str = "", depends_wired: bool = True,
+              sub_issues: int = 0, has_parent: bool = False) -> list[str]:
     """Everything `wave lint` charges one body with: the common contract, plus the type's template when labeled.
-    `depends_wired` mirrors the issue's blocked_by and `sub_issues` its count; both come from GitHub. The visible-
-    result warning (#119) reads the title too: a promise it alone makes must be verified by a Done-when item."""
-    missing = [s for s in ("## Done when", "## Handoff") if s not in body]
-    if not BRANCH_IN_BODY.search(body):
+    `depends_wired` mirrors the issue's blocked_by, `sub_issues` its count and `has_parent` the sub-issue API's
+    read end — all three come from GitHub. The contract branches on what the body is (#146): a parent with
+    sub-issues (an epic) is never dispatched, so it owes no `## Handoff`, no branch line and no `Parent:` line,
+    and a body with no parent owes no `Parent:` line either. The branch a leaf is charged lives in the
+    `## Handoff` section alone: lint output quoted elsewhere in the body is never taken for the branch (#146).
+    The visible-result warning (#119) reads the title too: a promise it alone makes must be verified by a
+    Done-when item."""
+    parent = sub_issues > 0
+    missing = [s for s in (("## Done when",) if parent else ("## Done when", "## Handoff")) if s not in body]
+    branch = BRANCH_IN_BODY.search(section(body, "## Handoff") or "")
+    if not parent and not branch:
         missing.append("branch line `git worktree add -b <branch>` (will be derived from the title)")
-    if not re.search(r"^Parent:\s*\S*#\d+", body, re.M):
+    if has_parent and not re.search(r"^Parent:\s*\S*#\d+", body, re.M):
         missing.append("`Parent: #N` first line")
     if "Depends on" in body and not depends_wired:
         missing.append("CONTRADICTION: body says 'Depends on' but no blocked_by is wired in GitHub")
-    mb = BRANCH_IN_BODY.search(body)
-    if mb and f"/{n}-" not in mb.group(1):
-        missing.append(f"CONTRADICTION: handoff branch `{mb.group(1)}` does not carry #{n}")
+    if branch and f"/{n}-" not in branch.group(1):
+        missing.append(f"CONTRADICTION: handoff branch `{branch.group(1)}` does not carry #{n}")
     closes = [int(num) for _, num in CLOSES.findall(body)]
     if closes and n not in closes:
         missing.append(f"CONTRADICTION: body closes {closes} but this is #{n}")
-    if sub_issues and "## Handoff" in body:
+    if parent and "## Handoff" in body:
         missing.append("a parent with a Handoff block: parents are never dispatched; move the handoff to the leaves")
     if not has_evidence(body):
         missing.append("no evidence: neither `file:line` nor `file` + `symbol`")
@@ -3637,7 +3655,8 @@ def cmd_lint(default: Repo | None, a):
         typ = issue_type(iss)
         missing = lint_body(body, n, typ, title=iss.get("title") or "",
                             depends_wired=bool(repo.blocked_by(n)) if "Depends on" in body else True,
-                            sub_issues=len(repo.sub_issues(n)) if "## Handoff" in body else 0)
+                            sub_issues=len(repo.sub_issues(n)),
+                            has_parent=repo.parent(n) is not None)
         problems += bool(missing)
         where = f"[{typ}] templates/issue/{typ}.md" if typ else "[no type] the common contract"
         note = "" if typ else " (no type label — bug, story, chore, feature — its template was not charged)"
@@ -4479,6 +4498,7 @@ GUARANTEES = [
     ("resolve --continue refuses leftover conflict markers, even once staged", "cmd_resolve --continue", "conflict markers remain", True),
     ("resolve pushes only a gated commit, with a plain push", "cmd_resolve -> run_gate", "exit 3 and nothing pushed on a red gate", True),
     ("lint flags text/data contradictions", "cmd_lint -> lint_body", "CONTRADICTION: ...", True),
+    ("lint's contract reads what the body is (#146): a parent with sub-issues owes no `## Handoff`, branch line or `Parent:`, a body with no parent owes no `Parent:` line while a nested leaf still does, and the branch — lint's charge and `branch_for`'s derivation alike — lives in the `## Handoff` section, so lint output quoted elsewhere is never taken for the branch", "cmd_lint -> lint_body; branch_for <- prepare, dispatch, order", "`wave lint <epic>` prints ok and exits 0 without a Handoff; `wave lint 146` passes with its quoted lint output; prepare derives the handoff branch, never the quote (tests/test_commands.py EpicLint, tests/test_pure.py BranchFor)", True),
     ("lint charges the issue's type template by label, names it and each missing section; no type label warns and charges the common contract", "cmd_lint -> lint_body + lint_type", "[bug] templates/issue/bug.md — missing `## Reprodução`: ...; [no type] the common contract — ok (no type label — ...)", True),
     ("the define skill creates nothing on GitHub: its only door is `wave plan` behind `--dry-run` and an explicit OK", "skills/define/SKILL.md + tests/test_define_skill.py", "the test greps the skill for GitHub write commands (issue create/edit, PR create/merge, `gh api -X POST`) and finds none, and pins the dry-run + OK wording", True),
     ("a define session's plan directory passes lint before anything exists: fill_refs with provisional numbers, then the same lint_body `wave lint` runs on GitHub", "tests/test_define_skill.py (tests/define-plan/)", "the worked example lints clean after fill; deleting its branch line, a sensor, or adding a write command fails the suite", True),

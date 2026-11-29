@@ -51,6 +51,25 @@ class BranchFor(unittest.TestCase):
                "body": "```bash\ngit worktree add -b feat/3-from-body ../r-3 origin/main\n```"}
         self.assertEqual(wave.branch_for(iss), "feat/3-from-body")
 
+    def test_the_handoff_section_beats_a_quoted_worktree_line(self):
+        """#146: lint output quoted in a reproduction sits earlier in the body than the real `## Handoff`;
+        the branch dispatch and `wave prepare` derive must be the handoff's, never the quote's."""
+        iss = {"number": 146, "title": "Anything", "labels": [],
+               "body": ("## Reprodução\n\n1. Run `wave lint`.\n\n   ```\n"
+                        "   branch line `git worktree add -b <branch>` (will be derived from the title)\n   ```\n\n"
+                        "## Handoff\n\n```bash\ngit worktree add -b fix/146-epic-lint-contract ../setwave-146 origin/main\n```\n")}
+        self.assertEqual(wave.branch_for(iss), "fix/146-epic-lint-contract")
+
+    def test_a_body_token_that_is_no_git_refname_falls_through_to_the_title(self):
+        """#146 review: the token `branch_for` captures is issue text and feeds `git worktree add -b` argv;
+        a token carrying shell metacharacters (or a template placeholder like `<branch>`) is not a branch —
+        derive from the title instead of passing it on."""
+        iss = {"number": 84, "title": "Crash on save", "labels": [{"name": "bug"}],
+               "body": "## Handoff\n\n```bash\ngit worktree add -b 'chore/1-x; rm -rf /' ../r-84 origin/main\n```\n"}
+        self.assertEqual(wave.branch_for(iss), "fix/84-crash-on-save")
+        iss["body"] = "## Handoff\n\n```bash\ngit worktree add -b <branch> ../r-84 origin/main\n```\n"
+        self.assertEqual(wave.branch_for(iss), "fix/84-crash-on-save")
+
     def test_derived_from_the_title(self):
         iss = {"number": 4, "title": "Make `wave next` see blockers!", "labels": [], "body": None}
         self.assertEqual(wave.branch_for(iss), "feat/4-make-wave-next-see-blockers")
