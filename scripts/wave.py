@@ -2121,7 +2121,7 @@ def cmd_dispatch(default: Repo | None, a):
         iss = repo.issue(n)
         if not a.no_prepare and not a.dry_run and "## Handoff" not in (iss.get("body") or ""):
             try:
-                iss, _, _ = prepare_issue(repo, n)
+                iss, _, _ = prepare_issue(repo, n, comment_gaps=bool(repo.cfg.get("prepare_comments")))
                 print(f"{key(repo, n)}: no `## Handoff` in the body — prepare wrote it")
             except SystemExit as e:  # the write is an upgrade, not a precondition: the prompt carries the same facts
                 print(f"{key(repo, n)}: no `## Handoff` in the body and prepare could not write it "
@@ -3691,6 +3691,12 @@ def cmd_lint(default: Repo | None, a):
 
 PREPARE_COMMENT = "handoff added by `wave prepare`"
 
+# the one statement of when prepare may comment on GitHub (#151): the --comment-gaps help and the
+# GUARANTEES row derive from here, so they cannot drift apart (no_ci_reason's pattern).
+PREPARE_COMMENT_RULE = ('prepare writes the `## Handoff` into the body and prints the gap questions; it never '
+                        'comments or posts to GitHub without opt-in — `--comment-gaps`, or `.wave.json` '
+                        '"prepare_comments": true')
+
 SIZE_FILE = re.compile(r"[\w./-]+\.(?:rs|ts|tsx|js|jsx|py|go|swift|kt|rb|php|cs|java|yml|yaml|toml|json|md)\b")
 
 # the smart zone (#121): models perform best near ~100k tokens of context — the owner's heuristic,
@@ -3852,12 +3858,14 @@ def prepared_note(body: str) -> str:
     return "\n".join(out)
 
 
-def prepare_issue(repo: Repo, n: int) -> tuple[dict, str, list[tuple[str, str]]]:
+def prepare_issue(repo: Repo, n: int, comment_gaps: bool = False) -> tuple[dict, str, list[tuple[str, str]]]:
     """The facts of a handoff written into the issue's body (`## Handoff` appended, or an existing one
     replaced in place with every other byte kept), the judgement it cannot write returned as questions,
-    and — once, when judgement is missing — a comment naming the gap. A parent is refused at the door:
-    parents are never dispatched, so none ever receives a Handoff (`lint` stays as the second net).
-    Returns the refreshed issue, what happened to the body (appended | updated | current) and the questions."""
+    and — only when `comment_gaps` opts in — once, when judgement is missing, a comment naming the gap
+    (#151: a public comment is a publication; the trail already lives in the body and in the questions).
+    A parent is refused at the door: parents are never dispatched, so none ever receives a Handoff
+    (`lint` stays as the second net). Returns the refreshed issue, what happened to the body
+    (appended | updated | current) and the questions."""
     repo.fetch()
     iss = repo.issue(n)
     subs = repo.sub_issues(n)
@@ -3871,7 +3879,7 @@ def prepare_issue(repo: Repo, n: int) -> tuple[dict, str, list[tuple[str, str]]]
     if new != body:
         edit_issue_body(repo, n, body, new)
     gaps = prepare_questions(new)
-    if gaps:
+    if gaps and comment_gaps:
         comments = repo.api(f"repos/{repo.slug}/issues/{n}/comments?per_page=100", paginate=True) or []
         if not any(PREPARE_COMMENT in (c.get("body") or "") for c in comments):
             repo.gh(["issue", "comment", str(n), "-R", repo.slug,
@@ -3884,7 +3892,8 @@ def prepare_issue(repo: Repo, n: int) -> tuple[dict, str, list[tuple[str, str]]]
 def cmd_prepare(default: Repo | None, a):
     for ref in a.issues:
         repo, n = parse_ref(ref, default)
-        iss, what, gaps = prepare_issue(repo, n)
+        opt_in = a.comment_gaps or bool(repo.cfg.get("prepare_comments"))
+        iss, what, gaps = prepare_issue(repo, n, comment_gaps=opt_in)
         print(f"{key(repo, n)}: " + {"appended": "Handoff appended to the body",
                                      "updated": "Handoff updated in place in the body",
                                      "current": "Handoff already current — nothing written"}[what]
@@ -3896,7 +3905,8 @@ def cmd_prepare(default: Repo | None, a):
             print(f"  {len(gaps)} thing(s) the tool cannot write — one question each, for the orchestrator to ask:")
             for g, q in gaps:
                 print(f"    {g}: {q}")
-            print("  commented on the issue: the gap trail (once; the next run writes nothing)")
+            print("  commented on the issue: the gap trail (once; the next run writes nothing)"
+                  if opt_in else "  no comment posted: the gap trail is opt-in (--comment-gaps)")
 
 
 def cmd_amend(default: Repo | None, a):
@@ -4493,8 +4503,9 @@ GUARANTEES = [
     ("merge applies the PR's ledger to its issue after the merge, in one comment, and reopens it while an item is open", "cmd_merge -> apply_ledger -> tick_issue", "ledger applied from PR #N: X done, Y dropped, Z remain", True),
     ("release refuses a dirty tree, a version not above the last tag, a checkout whose .wave.json `serial` lists no .claude-plugin manifest, a malformed version and an existing release branch — each with a named code", "cmd_release", "RELEASE-DIRTY-TREE / RELEASE-VERSION-NOT-NEWER / RELEASE-WRONG-WORKSPACE / RELEASE-BAD-VERSION / RELEASE-BRANCH-EXISTS", True),
     ("release prepares and stops: branch, bump commit, PR — it never merges, tags or publishes, and the owner's checkout returns to its branch (RELEASE-INCOMPLETE keeps the bump and names the recovery)", "cmd_release", "the PR url and the owner's remaining steps (merge, tag, gh release create)", True),
-    ("prepare writes only facts into the issue's `## Handoff` — appended, or an existing one replaced in place with every other byte kept — and asks, never answers, the judgement (Done when, evidence, ADR stub), one question per gap, commented once", "cmd_prepare -> prepare_issue, handoff_block, prepare_questions", "wave prepare <issue>: the block, the questions, one gap comment; the same facts twice write nothing", True),
+    ("prepare writes only facts into the issue's `## Handoff` — appended, or an existing one replaced in place with every other byte kept — and asks, never answers, the judgement (Done when, evidence, ADR stub), one question per gap", "cmd_prepare -> prepare_issue, handoff_block, prepare_questions", "wave prepare <issue>: the block and the questions; the same facts twice write nothing", True),
     ("prepare refuses a parent: an issue with sub-issues never receives a Handoff (lint stays as the second net)", "prepare_issue <- cmd_prepare, cmd_dispatch", "exit 1: PREPARE-PARENT: owner/name#N is a parent (N sub-issues); parents are never dispatched", True),
+    ("no GitHub comment or post from `prepare` without opt-in (#151): " + PREPARE_COMMENT_RULE + "; `dispatch`'s implicit prepare follows the same config key", "prepare_issue <- cmd_prepare (--comment-gaps), cmd_dispatch (.wave.json prepare_comments)", "tests/test_prepare.py: a default prepare's fake-gh log carries no `issue comment`; --comment-gaps posts exactly one, and a run over one already posted posts none; the config key opts the flag run and dispatch's implicit prepare in; SKILL.md states the same rule", True),
     ("amend writes the owner's answered Done-when once, before the Handoff, and never over one that exists; every line of the file must be an item", "cmd_amend -> with_done_when", "exit 2: amend refused: the body already has a `## Done when`", True),
     ("dispatch prepares an issue whose body has no `## Handoff` itself, so a bare issue works end to end; --no-prepare opts out and a failed write dispatches anyway", "cmd_dispatch -> prepare_issue", "no `## Handoff` in the body — prepare wrote it", True),
     ("the agent prompt names the sections the tool wrote and the ones the issue still lacks, so the agent verifies its premises harder where the issue is thin", "render_prompt -> prepared_note", "the {{PREPARED}} block of templates/agent.md", True),
@@ -4856,7 +4867,7 @@ def main(argv=None):
     x = s.add_parser("next", help="leaf issues ready to dispatch"); x.add_argument("epic"); x.add_argument("--batch", type=int, default=4); x.add_argument("--json", action="store_true")
     x = s.add_parser("epics", help="every open epic across the registry's repos (--slug / --repo for one), readiest first: leaves, closed, ready, blocked, in progress, last status comment"); x.add_argument("--slug", help="owner/name: scan that repo instead of the whole registry"); x.add_argument("--repo", default=argparse.SUPPRESS, help="path inside a repo: scan that repo instead of the whole registry"); x.add_argument("--json", action="store_true", help="one object per epic, for the SKILL's step 0")
     x = s.add_parser("dispatch", help="create worktrees + prompt files (runs doctor and refuses issues that are not READY)"); x.add_argument("issues", nargs="+"); x.add_argument("--dry-run", action="store_true"); x.add_argument("--force", action="store_true"); x.add_argument("--warm", action="store_true", help="Rust: `cargo fetch` in the main checkout first, so parallel builds only extract"); x.add_argument("--addendum", metavar="FILE", help="append this file verbatim to the end of every prompt of the batch and record it in the stamp — a --force/--respawn re-applies the recorded one"); x.add_argument("--respawn", action="store_true", help="this dispatch returns with a new strategy after the same failure twice: the stamp counts a respawn, not a plain resume"); x.add_argument("--no-prepare", action="store_true", help="do not run `wave prepare` on an issue whose body has no `## Handoff`"); x.add_argument("--budget", type=int, metavar="TOKENS", help="token ceiling per issue of this batch, stamped and carried by the prompt with the stop-at-80% rule (default: `budget` in .wave.json; `wave stats` shows spend vs ceiling)")
-    x = s.add_parser("prepare", help="write the facts of a handoff (branch, worktree, base, gate, skills, non-negotiables, Closes #N) into the issue's `## Handoff` — appended, or an existing one replaced in place — and print the judgement it cannot write, one question per gap, for the orchestrator to ask"); x.add_argument("issues", nargs="+")
+    x = s.add_parser("prepare", help="write the facts of a handoff (branch, worktree, base, gate, skills, non-negotiables, Closes #N) into the issue's `## Handoff` — appended, or an existing one replaced in place — and print the judgement it cannot write, one question per gap, for the orchestrator to ask"); x.add_argument("issues", nargs="+"); x.add_argument("--comment-gaps", action="store_true", help="also post the gap-trail comment, once — " + PREPARE_COMMENT_RULE)
     x = s.add_parser("amend", help="write the owner's answered criteria into the issue once: --done-when <file>, one `- [ ] item` per line, written before the Handoff, never over one that exists"); x.add_argument("issue"); x.add_argument("--done-when", metavar="FILE", required=True)
     x = s.add_parser("release", help="prepare a release and stop: bump both manifests on release/<version>, open the `Release <version>` PR with one note per PR since the last tag; --dry-run prints the branch, the diff and the notes. Merge, tag and gh release stay yours"); x.add_argument("version"); x.add_argument("--dry-run", action="store_true")
     x = s.add_parser("why", help="the premises behind READY / NOT READY for an issue, with evidence"); x.add_argument("refs", nargs="+")
