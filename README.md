@@ -26,7 +26,7 @@ The state lives in **GitHub** (sub-issues, `blocked_by`, PRs) and in **git** (wo
 /setwave:wave 77
 ```
 
-**Status:** v0.3.x. Built on and proven against one epic (30 issues, 11 PRs merged in one wave, [numbers below](#what-has-been-measured)). Cross-repo and multi-account are pinned by tests against a fake `gh` (two repos, two accounts); no real epic has spanned two repos yet. What is planned lives in [epic #1](https://github.com/CarlosDanielDev/setwave/issues/1); nowhere in this file is a planned feature described as existing.
+**Status:** v0.11.0. Built on and proven against one epic (30 issues, 11 PRs merged in one wave, [numbers below](#what-has-been-measured)). Cross-repo and multi-account are pinned by tests against a fake `gh` (two repos, two accounts); no real epic has spanned two repos yet. What is planned lives in [epic #1](https://github.com/CarlosDanielDev/setwave/issues/1); nowhere in this file is a planned feature described as existing.
 
 ## Install
 
