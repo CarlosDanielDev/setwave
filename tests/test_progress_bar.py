@@ -383,5 +383,152 @@ class Docs(unittest.TestCase):
         self.assertIn("wave-<N>", row[0], "the naming is part of the promise")
 
 
+class WaveRoster(unittest.TestCase):
+    """#148: `dispatch` records the wave roster in CONFIG_DIR/waves.json, keyed by slug — it extends while a
+    branch of the roster still lacks a MERGED PR in the cache, replaces it once the wave has landed, never
+    duplicates a `--force`/`--respawn` of an issue already in it, and `--dry-run` never writes."""
+
+    def setUp(self):
+        sandbox()
+        global NOW
+        NOW = time.time()
+        for f in (wave.WAVES, wave.PR_CACHE):
+            if f.exists():
+                f.unlink()
+        for n in (2, 7):
+            self._clear_seat(n)  # a leftover worktree makes --force take the re-use path, which never records
+
+    def _clear_seat(self, n: int) -> None:
+        wt = TMP / f"r-{n}"
+        if wt.exists():
+            head = subprocess.run(["git", "-C", str(wt), "rev-parse", "--abbrev-ref", "HEAD"],
+                                  capture_output=True, text=True).stdout.strip()
+            subprocess.run(["git", "-C", str(CLONE), "worktree", "remove", "--force", str(wt)],
+                           capture_output=True, text=True)
+            if head and head != "HEAD":
+                subprocess.run(["git", "-C", str(CLONE), "branch", "-D", head],
+                               capture_output=True, text=True)
+        subprocess.run(["git", "-C", str(CLONE), "worktree", "prune"], capture_output=True, text=True)
+        shutil.rmtree(wt, ignore_errors=True)
+        prompt = TMP / "r-handoffs" / f"{n}.md"
+        if prompt.exists():
+            prompt.unlink()
+
+    def tearDown(self):
+        for n in (2, 7):
+            self._clear_seat(n)
+
+    def roster(self) -> dict:
+        return json.loads(wave.WAVES.read_text())["o/r"]
+
+    def cache_entry(self, branch: str, state: str) -> None:
+        wave.PR_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        wave.PR_CACHE.write_text(json.dumps({"o/r": {branch: {"number": 900, "state": state}}}))
+
+    def test_dispatch_records_the_wave_roster(self):
+        p = run_wave("dispatch", "2", "--force", "--no-prepare")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        roster = self.roster()
+        self.assertEqual(roster["branches"], ["feat/2-ready"], roster)
+        self.assertIn("at", roster, "the roster carries when the dispatch recorded it")
+        wave.WAVES.unlink()
+        p = run_wave("dispatch", "7", "--dry-run", "--no-prepare")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse(wave.WAVES.exists(), "--dry-run never writes the roster")
+
+    def test_a_new_dispatch_extends_an_open_wave(self):
+        p = run_wave("dispatch", "2", "--force", "--no-prepare")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.cache_entry("feat/2-ready", "OPEN")  # the wave is open: its branch has no MERGED PR
+        p = run_wave("dispatch", "7", "--force", "--no-prepare")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        roster = self.roster()
+        self.assertEqual(len(roster["branches"]), 2, roster)
+        self.assertIn("feat/2-ready", roster["branches"])
+        p = run_wave("dispatch", "2", "--force", "--no-prepare")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        roster = self.roster()
+        self.assertEqual(len(roster["branches"]), 2, roster)
+        self.assertEqual(roster["branches"].count("feat/2-ready"), 1,
+                         "a --force of an issue already in the roster never duplicates its branch")
+
+    def test_a_finished_wave_is_replaced_by_the_next_dispatch(self):
+        p = run_wave("dispatch", "2", "--force", "--no-prepare")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.cache_entry("feat/2-ready", "MERGED")  # the wave landed: every branch has a MERGED PR
+        p = run_wave("dispatch", "7", "--force", "--no-prepare")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        roster = self.roster()
+        self.assertEqual(len(roster["branches"]), 1, roster)
+        self.assertNotIn("feat/2-ready", roster["branches"], "a landed wave is replaced, not extended")
+
+
+class Bars(unittest.TestCase):
+    """#148: `agents --bars` is the wave bar counted from the roster against the local PR cache — never gh,
+    never a Repo, never a write, empty line and exit 0 outside a wave repo, with no roster or a broken one;
+    `--line --bars` print both lines in one process and `bar()` is exact at the edges."""
+
+    def setUp(self):
+        sandbox()
+        global NOW
+        NOW = time.time()
+        for f in (wave.WAVES, wave.PR_CACHE):
+            if f.exists():
+                f.unlink()
+        fresh_repo("z", True)
+
+    def seed(self, merged: int, total_branches: list[str]) -> None:
+        wave.WAVES.parent.mkdir(parents=True, exist_ok=True)
+        wave.WAVES.write_text(json.dumps({"o/z": {"branches": total_branches, "at": ago(5)}}))
+        wave.PR_CACHE.write_text(json.dumps({"o/z": {b: {"number": 90 + i, "state": "MERGED" if i < merged
+                                                                     else "OPEN"}
+                                                     for i, b in enumerate(total_branches)}}))
+
+    def test_bars_count_merged_from_the_local_cache_not_gh(self):
+        self.seed(1, ["feat/2-z", "feat/3-z"])
+        before = len(gh_calls())
+        p = run_wave("agents", "--bars", cwd=Z)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout, "wave ▓▓▓▓░░░░ 1/2 (merged)\n", p.stdout)
+        self.assertEqual(len(gh_calls()), before, "the bar counts the cache; gh is never called")
+
+    def test_bars_outside_a_wave_repo_is_the_empty_line(self):
+        d = TMP / "not-a-repo"
+        d.mkdir(exist_ok=True)
+        p = run_wave("agents", "--bars", cwd=d)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout, "\n", "an empty line, no error text")
+        p = run_wave("agents", "--bars", cwd=Z)  # a wave repo with no roster degrades the same way
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout, "\n")
+
+    def test_a_broken_roster_is_the_empty_line(self):
+        wave.WAVES.parent.mkdir(parents=True, exist_ok=True)
+        wave.WAVES.write_text("{not json")
+        p = run_wave("agents", "--bars", cwd=Z)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout, "\n", "no bar beats a wrong bar")
+
+    def test_line_and_bars_print_two_lines_in_one_process(self):
+        self.seed(1, ["feat/2-z", "feat/3-z"])
+        p = run_wave("agents", "--line", "--bars", cwd=Z)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        lines = p.stdout.splitlines()
+        self.assertEqual(len(lines), 2, p.stdout)
+        self.assertTrue(lines[0].startswith("setwave: "), p.stdout)
+        self.assertEqual(lines[1], "wave ▓▓▓▓░░░░ 1/2 (merged)", p.stdout)
+        p = run_wave("agents", "--line", cwd=Z)  # --line alone stays the one line the #116 contract pins
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len(p.stdout.strip().splitlines()), 1, p.stdout)
+
+    def test_bar_renders_eight_cells_at_the_edges(self):
+        self.assertEqual(wave.bar("wave", 0, 4, "(merged)"), "wave ░░░░░░░░ 0/4 (merged)")
+        self.assertEqual(wave.bar("wave", 4, 4, "(merged)"), "wave ▓▓▓▓▓▓▓▓ 4/4 (merged)")
+        self.assertEqual(wave.bar("wave", 9, 4, "(merged)"), "wave ▓▓▓▓▓▓▓▓ 9/4 (merged)",
+                         "done > total never grows past the 8 cells")
+        self.assertEqual(wave.bar("wave", 3, 0, "(merged)"), "", "total = 0 is no bar, not an empty one")
+        self.assertEqual(wave.bar("wave", 1, 3, "(merged)"), "wave ▓▓▓░░░░░ 1/3 (merged)")
+
+
 if __name__ == "__main__":
     unittest.main()

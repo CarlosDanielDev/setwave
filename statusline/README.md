@@ -1,15 +1,16 @@
 # Seat progress in your statusline
 
 The setwave segment renders the wave's seats every turn, in any client, with zero
-interaction: `wave agents --line` prints one line —
+interaction: `wave agents --line --bars` prints two lines —
 
     setwave: 2 working · 1 stalled · 1 done(#99) · 0 dead
+    wave ▓▓▓▓░░░░ 2/4 (merged)
 
-— no color, no line break, under 120 characters, exit 0 always. It reads only local
-state (git, the dispatch stamps, the process probe, a local PR cache): **it never
-calls `gh`**, so a render is fast and free. Outside a git repo, or in a repo with no
-wave state, it prints an **empty line** and exits 0 — it degrades in silence and
-never breaks the statusline it is chained into.
+— no color, no line break, under 120 characters each, exit 0 always. It reads only local
+state (git, the dispatch stamps, the process probe, a local PR cache, the wave roster
+`dispatch` records): **it never calls `gh`**, so a render is fast and free. Outside a
+git repo, or in a repo with no wave state, it prints an **empty line** and exits 0 —
+it degrades in silence and never breaks the statusline it is chained into.
 
 ## What one render costs
 
@@ -30,7 +31,7 @@ none) and set `command` to:
 {
   "statusLine": {
     "type": "command",
-    "command": "sh -c 'in=$(cat); out=$(printf \"%s\" \"$in\" | <YOUR_CURRENT_COMMAND>); [ -n \"$out\" ] && printf \"%s\\n\" \"$out\"; python3 <PATH-TO-SETWAVE>/scripts/wave.py agents --line'"
+    "command": "sh -c 'in=$(cat); out=$(printf \"%s\" \"$in\" | <YOUR_CURRENT_COMMAND>); [ -n \"$out\" ] && printf \"%s\\n\" \"$out\"; python3 <PATH-TO-SETWAVE>/scripts/wave.py agents --line --bars'"
   }
 }
 ```
@@ -44,7 +45,7 @@ none) and set `command` to:
 {
   "statusLine": {
     "type": "command",
-    "command": "python3 <PATH-TO-SETWAVE>/scripts/wave.py agents --line"
+    "command": "python3 <PATH-TO-SETWAVE>/scripts/wave.py agents --line --bars"
   }
 }
 ```
@@ -65,6 +66,11 @@ and no settings beyond that one key.
 - The `done(#N)` count is as fresh as the last full `wave` command: every one
   refreshes a local PR cache the line reads (gh is never called at render time).
   An armed `wave agents --watch` keeps it current on every poll.
+- The wave bar (`wave ▓▓▓▓░░░░ 2/4 (merged)`) counts the roster `dispatch`
+  records in `waves.json` — the roster comes from `dispatch`, nothing else writes
+  it — against the same local PR cache, so the merged fraction is only as fresh
+  as the last complete command; the roster turns over when every branch of the
+  wave has merged, and the next `dispatch` starts the next one.
 - The host's own native per-agent rows render only for **named** spawns — the
   orchestrator names every agent `wave-<N>` (owner screenshots, 2026-11-03) — but
   that rendering is the host UI's call, not the plugin's: best effort, never a
