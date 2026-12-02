@@ -54,6 +54,30 @@ none) and set `command` to:
 dispatch` prints the segment command next to the stall watchdog. One consent is all
 it takes: the paste above is the whole installation.
 
+## Your own progress bars
+
+Not everything in a wave is a PR. Name a progress file in the repo's `.wave.json`
+and `--bars` appends your bars after the wave bar — same renderer, ` · `-separated:
+
+```json
+{ "progress": "progress.json" }
+```
+
+```json
+{"bars": [{"label": "Paper base", "done": 27, "total": 27, "note": "all verified"},
+          {"label": "variants", "done": 5, "total": 75, "note": "GLM 4 running"}]}
+```
+
+```
+wave ▓▓▓▓░░░░ 2/4 (merged) · Paper base ▓▓▓▓▓▓▓▓ 27/27 (all verified) · variants ▓░░░░░░░ 5/75 (GLM 4 running)
+```
+
+The path is relative to the repo root (so `../maestro-handoffs/progress.json` keeps
+a personal path out of a versioned file) or absolute, with `~` expanded. **You edit
+the file by hand — the setwave only reads it**, never writes it and never calls gh
+for it. A bar without a label, a non-integer done/total, or a total <= 0 is skipped
+while the rest render; a missing or broken file changes nothing; exit 0 always.
+
 ## Remove it
 
 Restore your previous statusLine: drop the `statusLine` key, or unwrap the command

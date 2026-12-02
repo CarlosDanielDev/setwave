@@ -1829,25 +1829,68 @@ def bar(label: str, done: int, total: int, note: str) -> str:
     return f"{label} {'▓' * filled}{'░' * (8 - filled)} {done}/{total} {note}"
 
 
+def user_bars(top: str) -> list[str]:
+    """The owner's own progress bars (#149): `.wave.json` names a `progress` file — relative paths resolve
+    against the repo root, `~` expands — whose `bars` render with the same `bar()` as the wave bar. The
+    setwave only reads it; the orchestrator edits it by hand. A bar without a label, a non-integer
+    done/total, or a total <= 0 is skipped and the rest render; newlines in label or note are flattened;
+    a missing or broken file changes nothing."""
+    try:
+        cfg = json.loads((Path(top) / ".wave.json").read_text())
+        progress = cfg.get("progress") if isinstance(cfg, dict) else None
+        if not isinstance(progress, str) or not progress.strip():
+            return []
+        path = Path(progress).expanduser()
+        if not path.is_absolute():
+            path = Path(top) / path
+        data = json.loads(path.read_text())
+        bars = data.get("bars") if isinstance(data, dict) else None
+        if not isinstance(bars, list):
+            return []
+        out = []
+        for b in bars:
+            if not isinstance(b, dict):
+                continue
+            label, done, total, note = b.get("label"), b.get("done"), b.get("total"), b.get("note", "")
+            if not isinstance(label, str) or not label.strip():
+                continue
+            if isinstance(done, bool) or not isinstance(done, int):
+                continue
+            if isinstance(total, bool) or not isinstance(total, int) or total <= 0:
+                continue
+            if not isinstance(note, str):
+                note = ""
+            flat_note = " ".join(note.split())
+            one = bar(" ".join(label.split()), done, total, f"({flat_note})" if flat_note else "")
+            if one:
+                out.append(one.rstrip())
+        return out
+    except Exception:
+        return []  # silence, never a broken statusline
+
+
 def bars_line(cwd: Path) -> str:
     """The wave bar line (#148), the `--bars` twin of `seat_line`: `wave ▓▓▓▓░░░░ 2/4 (merged)` — the roster
-    `dispatch` last recorded for this slug counted against the PR cache. Never gh, never a Repo, never a
-    write. Outside a git repo, a slug with no roster, or a roster that does not parse: the empty line —
-    `main` prints it before `Repo.from_cwd`, so exit 0 always."""
+    `dispatch` last recorded for this slug counted against the PR cache, then the owner's own progress
+    bars (#149) after it, ` · `-separated. Never gh, never a Repo, never a write. Outside a git repo: the
+    empty line; a slug with no roster, or one that does not parse, costs only the wave bar and never the
+    owner's bars — `main` prints it before `Repo.from_cwd`, so exit 0 always."""
     try:
         ok, top = sh_ok(["git", "rev-parse", "--show-toplevel"], cwd=cwd)
         if not ok:
             return ""
+        parts = user_bars(top.strip())
         ok, url = sh_ok(["git", "remote", "get-url", "origin"], cwd=Path(top.strip()))
         slug = slug_of_url(url) if ok else None
-        if not slug:
-            return ""
-        branches = wave_roster(slug).get("branches")
-        if not isinstance(branches, list) or any(not isinstance(b, str) for b in branches):
-            return ""  # no roster, or one that does not parse: no bar beats a wrong bar
-        cache = pr_cache(slug)
-        done = sum(1 for b in branches if cache.get(b, {}).get("state") == "MERGED")
-        return bar("wave", done, len(branches), "(merged)")
+        if slug:
+            branches = wave_roster(slug).get("branches")
+            if isinstance(branches, list) and all(isinstance(b, str) for b in branches):
+                cache = pr_cache(slug)
+                done = sum(1 for b in branches if cache.get(b, {}).get("state") == "MERGED")
+                wave_bar = bar("wave", done, len(branches), "(merged)")
+                if wave_bar:
+                    parts.insert(0, wave_bar)
+        return " · ".join(parts)
     except Exception:
         return ""  # the statusline renders every turn: any failure is the empty line, never a broken prompt
 
@@ -4643,6 +4686,7 @@ GUARANTEES = [
     ("the smart zone keeps every implementer in the context band where models perform best (#121): `smart_zone` in .wave.json validated exactly like `budget` (positive int, default 100000 — the owner's heuristic, never claimed as science), the Size line states the fit of a crude documented context estimate, dispatch warns `!` with split advice over the zone and never refuses, and stats/agents show spend and state vs zone", "zone_of -> size_note, cmd_dispatch, budget_rows, cmd_agents", "the zone clause of the Size line; the `!` over-zone warning; the zone words in `wave stats` and `wave agents` — estimate wording everywhere", True),
     ("seat progress is visible without running any command once armed (#116): `agents --line` renders `setwave: N working · N stalled · N done(#PR) · N dead` (one line, < 120 chars, exit 0 always) from local stamps/state alone — never gh, never a Repo, never a registry write, the empty line outside a wave repo — its done bucket is the PR cache every `pr_states()` refreshes, the chaining statusLine snippet ships in statusline/README.md (dispatch prints it, `init --yes` and `hooks install` offer it, never replacing the user's own), the SKILL mandates the chat seat table at every agent event, and every spawn is named wave-<N> so the host's native rows render", "cmd_agents --line / main <- seat_line <- pr cache; statusline/README.md; skills/wave/SKILL.md; tests/test_progress_bar.py", "`wave agents --line` in a wave repo, outside one and with no seats; dispatch prints the segment and the wave-<N> naming; the Docs tests fail if the SKILL mandate, the README or the guarantee leave", True),
     (WAVE_BAR_RULE + ": `agents --bars` renders `wave ▓▓▓▓░░░░ 2/4 (merged)` (#148) from the roster `dispatch` records in waves.json, counted against the PR cache — never gh, never a Repo, never a write, empty line and exit 0 outside a wave repo, with no roster or on a broken one; `--line --bars` print both lines in one process, `bar()` fills `round(8 * done / total)` capped at the 8 cells and omits the bar when total = 0", "cmd_dispatch -> note_wave; main --bars / bars_line <- wave_roster, pr_cache; statusline/README.md; tests/test_progress_bar.py", "`wave agents --bars` in a wave repo, outside one, with no roster and with a broken one; dispatch prints the `--line --bars` command; the Docs tests fail if the README or the guarantee leave", True),
+    ("the owner's own progress bars render on `agents --bars` (#149): `.wave.json` `progress` names a JSON file the orchestrator edits by hand — the setwave only reads it, never writes it, never gh; each `bars` entry renders with the same `bar()` after the wave bar, ` · `-separated, alone when no wave roster exists; a bar without a label, a non-integer done/total, or total <= 0 is skipped, newlines in label/note are flattened, a relative path resolves against the repo root and `~` expands, and a missing or broken file changes nothing (exit 0)", "bars_line -> user_bars; main --bars; statusline/README.md; docs/decisions/010", "tests/test_progress_bar.py: the two user bars after the wave bar; user bars alone without a roster; the relative path against the repo root and `~`; a missing/broken file changing nothing; an invalid bar skipped and newlines flattened; the Docs tests fail if the README or the guarantee leave", True),
 ]
 
 
