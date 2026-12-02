@@ -1669,6 +1669,8 @@ def broken_crates(root: Path, home: Path) -> tuple[int, list[tuple[Path, list[st
 # ---------------------------------------------------------------- seat line (#116)
 
 PR_CACHE = CONFIG_DIR / "pr-states.json"  # what `agents --line` reads as its done bucket; `pr_states` refreshes it
+WAVES = CONFIG_DIR / "waves.json"  # the wave roster `dispatch` records (#148): what `agents --bars` counts against PR_CACHE
+WAVE_BAR_RULE = "a barra da onda é visível sem rodar comando nenhum e nunca chama gh"  # the #148 promise, one constant for the GUARANTEES row and its test: wording drift on either side breaks the pin
 
 
 def note_pr_states(slug: str, states: dict[str, dict] | None) -> None:
@@ -1694,6 +1696,46 @@ def pr_cache(slug: str) -> dict[str, dict]:
     """The cached PR of each head branch of `slug`, {} when no full command has run yet (or it failed)."""
     try:
         return json.loads(PR_CACHE.read_text()).get(slug, {})
+    except (OSError, ValueError):
+        return {}
+
+
+def note_wave(slug: str, branch: str) -> None:
+    """Record the wave roster `agents --bars` counts (#148), beside the PR cache and under the same
+    best-effort rules: a dispatch extends the roster while a branch of it still lacks a MERGED PR in the
+    cache, and replaces it once every branch has merged — the wave is over, the next one starts clean. A
+    `--force`/`--respawn` of an issue already in the roster never duplicates its branch. A failed read
+    writes nothing and a failed write is silent — the roster is the bar's input, never a command's result."""
+    try:
+        roster = {}
+        try:
+            roster = json.loads(WAVES.read_text())
+        except (OSError, ValueError):
+            pass
+        if not isinstance(roster, dict):
+            roster = {}
+        entry = roster.get(slug)
+        branches = entry.get("branches") if isinstance(entry, dict) else None
+        cache = pr_cache(slug)
+        open_wave = isinstance(branches, list) and bool(branches) \
+            and any(cache.get(b, {}).get("state") != "MERGED" for b in branches)
+        if open_wave:
+            if branch not in branches:
+                branches.append(branch)
+        else:
+            branches = [branch]
+        roster[slug] = {"branches": branches, "at": now_iso()}
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        WAVES.write_text(json.dumps(roster))
+    except OSError:
+        pass
+
+
+def wave_roster(slug: str) -> dict:
+    """The roster entry of `slug`, {} when no dispatch has run yet (or the file does not parse)."""
+    try:
+        entry = json.loads(WAVES.read_text()).get(slug)
+        return entry if isinstance(entry, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -1774,6 +1816,38 @@ def seat_line(cwd: Path, now: float | None = None) -> str:
             if len(named) < 120:
                 return named
         return plain
+    except Exception:
+        return ""  # the statusline renders every turn: any failure is the empty line, never a broken prompt
+
+
+def bar(label: str, done: int, total: int, note: str) -> str:
+    """One bar row (`wave ▓▓▓▓░░░░ 2/4 (merged)`): 8 cells, filled `round(8 * done / total)` — capped at the
+    8 cells when done > total, and no bar at all when total = 0 (nothing to count is no bar, not an empty one)."""
+    if total <= 0:
+        return ""
+    filled = max(0, min(8, round(8 * done / total)))
+    return f"{label} {'▓' * filled}{'░' * (8 - filled)} {done}/{total} {note}"
+
+
+def bars_line(cwd: Path) -> str:
+    """The wave bar line (#148), the `--bars` twin of `seat_line`: `wave ▓▓▓▓░░░░ 2/4 (merged)` — the roster
+    `dispatch` last recorded for this slug counted against the PR cache. Never gh, never a Repo, never a
+    write. Outside a git repo, a slug with no roster, or a roster that does not parse: the empty line —
+    `main` prints it before `Repo.from_cwd`, so exit 0 always."""
+    try:
+        ok, top = sh_ok(["git", "rev-parse", "--show-toplevel"], cwd=cwd)
+        if not ok:
+            return ""
+        ok, url = sh_ok(["git", "remote", "get-url", "origin"], cwd=Path(top.strip()))
+        slug = slug_of_url(url) if ok else None
+        if not slug:
+            return ""
+        branches = wave_roster(slug).get("branches")
+        if not isinstance(branches, list) or any(not isinstance(b, str) for b in branches):
+            return ""  # no roster, or one that does not parse: no bar beats a wrong bar
+        cache = pr_cache(slug)
+        done = sum(1 for b in branches if cache.get(b, {}).get("state") == "MERGED")
+        return bar("wave", done, len(branches), "(merged)")
     except Exception:
         return ""  # the statusline renders every turn: any failure is the empty line, never a broken prompt
 
@@ -2179,6 +2253,7 @@ def cmd_dispatch(default: Repo | None, a):
                 if missing:
                     excl_path.parent.mkdir(parents=True, exist_ok=True)
                     excl_path.write_text(text + ("\n" if text and not text.endswith("\n") else "") + "\n".join(missing) + "\n")
+            note_wave(repo.slug, branch)  # the roster `agents --bars` counts (#148): extends while the wave is open, replaced once it has landed
         print(f"{key(repo, n)}: {branch} -> {wt}\n    prompt: {path}   (base origin/{repo.base} = {sha})")
         print(f"    {size_note(size, zone)}")
         if zone_estimate(size) > zone:  # a warning, never a refusal: the budget ceiling stays the only hard brake
@@ -2186,7 +2261,7 @@ def cmd_dispatch(default: Repo | None, a):
                   f"estimate from the issue's text, not a live context window: split this issue before dispatching it")
     print("\nDispatch one Agent (general-purpose) per prompt file, all in ONE message, each named wave-<N> (N = its issue: the host renders its native progress rows for named agents only — anonymous spawns get none); prompt = file content verbatim.")
     print("Arm the stall watchdog in the background: `wave agents --watch --once` — it exits 1 with the worktree's line at the first stall (its ending is the notification; re-arm after handling). Plain `--watch` reports each new hit and never ends; re-run `wave agents --check` on a 15–20 min timer either way.")
-    print(f"Seat progress without running anything: the statusline segment — `python3 {HERE}/wave.py agents --line` chained after your statusLine (never replaces it); the exact snippet ships in statusline/README.md.")
+    print(f"Seat progress without running anything: the statusline segment — `python3 {HERE}/wave.py agents --line --bars` chained after your statusLine (never replaces it); the exact snippet ships in statusline/README.md. `--bars` adds the wave bar, counted from the roster this command records.")
 
 
 def cmd_prompt(default: Repo | None, a):
@@ -4567,6 +4642,7 @@ GUARANTEES = [
     ("merge never arms the CI wait for a repo that cannot produce checks, even when the checks read fails; every NO-CI stop — the verify gate's, the no-evidence refusal's and the wait's — prints the ready gh pr merge command", "merge_ci_step + match_head_commit_cmd <- cmd_merge", "NO-CI stop in seconds with `gh pr merge <N> -R <slug> --squash --match-head-commit <sha>`", True),
     ("the smart zone keeps every implementer in the context band where models perform best (#121): `smart_zone` in .wave.json validated exactly like `budget` (positive int, default 100000 — the owner's heuristic, never claimed as science), the Size line states the fit of a crude documented context estimate, dispatch warns `!` with split advice over the zone and never refuses, and stats/agents show spend and state vs zone", "zone_of -> size_note, cmd_dispatch, budget_rows, cmd_agents", "the zone clause of the Size line; the `!` over-zone warning; the zone words in `wave stats` and `wave agents` — estimate wording everywhere", True),
     ("seat progress is visible without running any command once armed (#116): `agents --line` renders `setwave: N working · N stalled · N done(#PR) · N dead` (one line, < 120 chars, exit 0 always) from local stamps/state alone — never gh, never a Repo, never a registry write, the empty line outside a wave repo — its done bucket is the PR cache every `pr_states()` refreshes, the chaining statusLine snippet ships in statusline/README.md (dispatch prints it, `init --yes` and `hooks install` offer it, never replacing the user's own), the SKILL mandates the chat seat table at every agent event, and every spawn is named wave-<N> so the host's native rows render", "cmd_agents --line / main <- seat_line <- pr cache; statusline/README.md; skills/wave/SKILL.md; tests/test_progress_bar.py", "`wave agents --line` in a wave repo, outside one and with no seats; dispatch prints the segment and the wave-<N> naming; the Docs tests fail if the SKILL mandate, the README or the guarantee leave", True),
+    (WAVE_BAR_RULE + ": `agents --bars` renders `wave ▓▓▓▓░░░░ 2/4 (merged)` (#148) from the roster `dispatch` records in waves.json, counted against the PR cache — never gh, never a Repo, never a write, empty line and exit 0 outside a wave repo, with no roster or on a broken one; `--line --bars` print both lines in one process, `bar()` fills `round(8 * done / total)` capped at the 8 cells and omits the bar when total = 0", "cmd_dispatch -> note_wave; main --bars / bars_line <- wave_roster, pr_cache; statusline/README.md; tests/test_progress_bar.py", "`wave agents --bars` in a wave repo, outside one, with no roster and with a broken one; dispatch prints the `--line --bars` command; the Docs tests fail if the README or the guarantee leave", True),
 ]
 
 
@@ -4863,6 +4939,7 @@ def main(argv=None):
     x = s.add_parser("doctor", help="preflight: gh, git, clean checkout, gate, protected paths, dead agents, retry ceiling, leftover worktrees, cargo cache, disk, batch size"); x.add_argument("--batch", type=int, default=4); x.add_argument("--fix-cache", action="store_true", help="move each half-extracted crate to ~/.config/setwave/quarantine/ (never deletes)"); x.add_argument("--epic", help="also run the state sweep of this epic as a soft check")
     x = s.add_parser("agents", help="every issue worktree: age since dispatch, minutes since the newest change, PR, verdict (working | stalled | likely dead | done); --check exits 1 naming the recovery; --watch reports each new stall and keeps polling (--once: exit 1 at the first)")
     x.add_argument("--line", action="store_true", help="one statusline line instead of the table: `setwave: N working · N stalled · N done(#PR) · N dead` — local stamps/state only, never gh, empty line and exit 0 outside a wave repo (< 120 chars, no color); wins over --check/--watch")
+    x.add_argument("--bars", action="store_true", help="a second statusline line, the wave bar (#148): `wave ▓▓▓▓░░░░ 2/4 (merged)` — the roster `dispatch` records in waves.json counted against the local PR cache, never gh, empty line and exit 0 outside a wave repo, with no roster or on a broken one; combinable with --line in one process")
     x.add_argument("--check", action="store_true", help="exit 1 when an agent is stalled or likely dead, printing SendMessage (gate in foreground) or dispatch --force --respawn")
     x.add_argument("--watch", action="store_true", help="keep watching, printing each new stall or death once and never ending — one false hit consumes nothing; GitHub is re-asked every cycle")
     x.add_argument("--once", action="store_true", help="with --watch: exit 1 with the first hit's line instead of keeping watch — the ending is the notification, re-arm after handling")
@@ -4892,8 +4969,11 @@ def main(argv=None):
     a = p.parse_args(argv)
     if a.cmd == "stats":
         return cmd_stats()
-    if a.cmd == "agents" and getattr(a, "line", False):
-        print(seat_line(Path.cwd()))  # before Repo.from_cwd: a statusline render never gh's for the base, never registers the repo, never logs a run — exit 0 always
+    if a.cmd == "agents" and (getattr(a, "line", False) or getattr(a, "bars", False)):
+        if getattr(a, "line", False):
+            print(seat_line(Path.cwd()))  # before Repo.from_cwd: a statusline render never gh's for the base, never registers the repo, never logs a run — exit 0 always
+        if getattr(a, "bars", False):
+            print(bars_line(Path.cwd()))  # the wave bar (#148): the same contract, the roster `dispatch` wrote against the PR cache
         return
     default: Repo | None
     try:
