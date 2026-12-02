@@ -7,21 +7,45 @@ and their own call logs, so `NoWrites` in test_commands keeps reading a log with
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import unittest
 
-from helpers import TMP, WAVE, run_wave, sandbox, wave
+from helpers import TMP, WAVE, git, run_wave, sandbox, wave
 
 BARE = "Parent: #1\n\nMake the thing faster.\n"
 ANSWERS = "- [ ] the suite passes — owner: implementer\n- [ ] the doc names the flag\n"
 L = TMP / "l"
+PC, PD = TMP / "pc", TMP / "pd"  # o/pc (prepare_comments: true) and o/pd (false): the #151 config opt-in
 
 
 def setUpModule():
     sandbox()
     import test_liveness  # the o/l clone its setUpModule builds is the dispatch sandbox here too
     test_liveness.setUpModule()
+    optin_repos()
+
+
+def optin_repos():
+    """Two more registered repos whose origin/main `.wave.json` sets `prepare_comments` true (o/pc) and
+    false (o/pd) — the #151 config opt-in, for `prepare` and for dispatch's implicit prepare. The slugs
+    and paths are deliberately not o/c: `test_cache` owns that slug and that directory."""
+    if PC.exists():
+        return
+    reg_file = TMP / "config" / "repos.json"
+    reg = json.loads(reg_file.read_text())
+    for slug, clone, on in (("o/pc", PC, True), ("o/pd", PD, False)):
+        bare = TMP / "remote" / f"{slug}.git"
+        bare.parent.mkdir(parents=True, exist_ok=True)
+        git("init", "-q", "--bare", str(bare), cwd=TMP)
+        git("clone", "-q", str(bare), str(clone), cwd=TMP)
+        (clone / ".wave.json").write_text(json.dumps({"base": "main", "gate": ["true"], "prepare_comments": on}))
+        git("add", ".", cwd=clone)
+        git("commit", "-q", "-m", "base", cwd=clone)
+        git("push", "-q", "origin", "main", cwd=clone)
+        reg["repos"][slug] = {"path": str(clone)}
+    reg_file.write_text(json.dumps(reg))
 
 
 def writes_allowed(*args, cwd=None, log: str):
@@ -31,6 +55,23 @@ def writes_allowed(*args, cwd=None, log: str):
     f = TMP / f"gh-{log}.log"
     calls = [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
     return p, calls
+
+
+def writes_at(args: list[str], fixtures, log: str):
+    """`writes_allowed` against a scenario fixture directory: GitHub as the test already left it."""
+    env = {**os.environ, "FAKE_GH_EDIT": "1", "FAKE_GH_LOG": str(TMP / f"gh-{log}.log"),
+           "FAKE_GH_FIXTURES": str(fixtures)}
+    p = subprocess.run([sys.executable, str(WAVE), *args], cwd=sandbox(), capture_output=True, text=True, env=env)
+    f = TMP / f"gh-{log}.log"
+    calls = [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
+    return p, calls
+
+
+def scenario(name: str):
+    """A fresh copy of tests/fixtures a test may mutate into any state GitHub needs to be in."""
+    d = TMP / name
+    shutil.copytree(WAVE.parent.parent / "tests" / "fixtures", d, dirs_exist_ok=True)
+    return d
 
 
 def edited_body(calls) -> str | None:
@@ -44,7 +85,7 @@ def comments(calls) -> list[str]:
 
 class Prepare(unittest.TestCase):
     def test_a_bare_issue_gets_the_handoff_appended_and_the_questions_listed(self):
-        p, calls = writes_allowed("prepare", "70", log="prepare-70")
+        p, calls = writes_allowed("prepare", "70", "--comment-gaps", log="prepare-70")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         body = edited_body(calls)
         self.assertIsNotNone(body, p.stdout + p.stderr)
@@ -58,8 +99,39 @@ class Prepare(unittest.TestCase):
         self.assertIn("?", p.stdout, "each gap becomes the exact question to ask")
         posted = comments(calls)
         self.assertEqual(len(posted), 1, calls)
-        self.assertIn("wave prepare", posted[0])
+        self.assertIn(wave.PREPARE_COMMENT, posted[0])
         self.assertIn("Done when", posted[0])
+        self.assertIn("commented on the issue", p.stdout, "the opt-in run says what it posted")
+
+    def test_a_default_prepare_writes_and_asks_but_never_comments(self):
+        """#151: the gap trail is a publication — the default run writes the body, prints the questions
+        and posts nothing; the fake-gh call log carries no `issue comment` at all."""
+        p, calls = writes_allowed("prepare", "70", log="prepare-70-no-comment")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIsNotNone(edited_body(calls), "the Handoff is still written")
+        self.assertIn("Done when", p.stdout)
+        self.assertIn("?", p.stdout, "the questions are still printed")
+        self.assertEqual(comments(calls), [], "no `gh issue comment` call without opt-in")
+        self.assertNotIn("commented on the issue", p.stdout)
+        self.assertIn("opt-in", p.stdout, "the run names the opt-in instead")
+
+    def test_a_trail_already_on_the_issue_is_never_posted_twice(self):
+        d = scenario("prepare-dedup-151")
+        (d / "repos_o_r_issues_70_comments.json").write_text(json.dumps(
+            [{"body": wave.PREPARE_COMMENT + ": the facts are in the body; still needing a human: Done when."}]))
+        p, calls = writes_at(["prepare", "70", "--comment-gaps"], d, log="prepare-70-dedup")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(comments(calls), [], "the once-only dedup still holds")
+
+    def test_the_config_key_opts_in_and_false_stays_silent(self):
+        p, calls = writes_allowed("prepare", "o/pc#20", log="prepare-opc20")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        posted = comments(calls)
+        self.assertEqual(len(posted), 1, calls)
+        self.assertIn(wave.PREPARE_COMMENT, posted[0], f"`.wave.json` prepare_comments: true opts in without the flag\n{p.stdout}\n{p.stderr}")
+        p, calls = writes_allowed("prepare", "o/pd#21", log="prepare-opd21")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(comments(calls), [], "prepare_comments: false never comments")
 
     def test_a_parent_is_refused_before_any_write(self):
         p, calls = writes_allowed("prepare", "1", log="prepare-1")
@@ -138,6 +210,18 @@ class Dispatch(unittest.TestCase):
         prompt = (TMP / "l-handoffs" / "13.md").read_text()
         self.assertIn("written by `wave prepare`", prompt, "the prompt says the Handoff was tool-supplied")
         self.assertTrue((TMP / "l-13" / ".setwave.json").exists(), "the dispatch itself went on end to end")
+        self.assertEqual(comments(calls), [], "#151: the implicit prepare comments nothing with no config key")
+
+    def test_dispatch_comments_only_when_the_config_opts_in(self):
+        """#151: dispatch's implicit prepare reads the same `.wave.json` key; o/pc's is true, so the
+        gap trail rides the dispatch — still exactly once."""
+        self.assertFalse((TMP / "pc-20").exists())
+        p, calls = writes_allowed("dispatch", "20", cwd=PC, log="dispatch-opc20")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("o/pc#20: no `## Handoff` in the body — prepare wrote it", p.stdout)
+        posted = comments(calls)
+        self.assertEqual(len(posted), 1, calls)
+        self.assertIn(wave.PREPARE_COMMENT, posted[0], f"dispatch's implicit prepare did not comment\n{p.stdout}\n{p.stderr}")
 
     def test_no_prepare_leaves_the_body_and_the_prompt_alone(self):
         p, calls = writes_allowed("dispatch", "14", "--no-prepare", cwd=L, log="dispatch-14")
@@ -253,6 +337,12 @@ class Skill(unittest.TestCase):
         self.assertIn("--done-when", skill)
         self.assertIn("skip", skill)
         self.assertIn("--no-prepare", skill)
+
+    def test_the_skill_states_the_no_comment_without_opt_in_rule(self):
+        skill = (WAVE.parent.parent / "skills" / "wave" / "SKILL.md").read_text()
+        self.assertIn("never comments or posts to GitHub without opt-in", skill)
+        self.assertIn("--comment-gaps", skill)
+        self.assertIn('"prepare_comments": true', skill)
 
 
 if __name__ == "__main__":
