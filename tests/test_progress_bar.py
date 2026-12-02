@@ -530,5 +530,133 @@ class Bars(unittest.TestCase):
         self.assertEqual(wave.bar("wave", 1, 3, "(merged)"), "wave ▓▓▓░░░░░ 1/3 (merged)")
 
 
+class UserBars(unittest.TestCase):
+    """#149: `.wave.json` `progress` names a JSON file the orchestrator edits by hand (the setwave only
+    reads it); its `bars` render with the same `bar()` after the wave bar, ` · `-separated — alone when
+    no wave roster exists, the relative path resolving against the repo root and `~` expanding, a missing
+    or broken file changing nothing, an invalid bar skipped, newlines flattened, and gh never called."""
+
+    BARS = json.dumps({"bars": [{"label": "Paper base", "done": 27, "total": 27, "note": "all verified"},
+                                {"label": "variants", "done": 5, "total": 75, "note": "GLM 4 running"}]})
+
+    def setUp(self):
+        sandbox()
+        global NOW
+        NOW = time.time()
+        for f in (wave.WAVES, wave.PR_CACHE):
+            if f.exists():
+                f.unlink()
+        fresh_repo("z", True)
+        self._home = os.environ.get("HOME")
+        self._cfg = (Z / ".wave.json").read_text()
+
+    def tearDown(self):
+        if self._home is not None:
+            os.environ["HOME"] = self._home
+        else:
+            os.environ.pop("HOME", None)
+
+    def set_progress(self, text: str | None, name: str = "progress.json") -> None:
+        cfg = json.loads((Z / ".wave.json").read_text())
+        if text is None:
+            cfg.pop("progress", None)
+        else:
+            cfg["progress"] = name
+        (Z / ".wave.json").write_text(json.dumps(cfg))
+        target = Path(name).expanduser()
+        if not target.is_absolute():
+            target = Z / target
+        if text is not None:
+            target.write_text(text)
+        return target
+
+    def seed_wave(self) -> None:
+        wave.WAVES.parent.mkdir(parents=True, exist_ok=True)
+        wave.WAVES.write_text(json.dumps({"o/z": {"branches": ["feat/2-z", "feat/3-z"], "at": ago(5)}}))
+        wave.PR_CACHE.write_text(json.dumps({"o/z": {"feat/2-z": {"number": 90, "state": "MERGED"},
+                                                     "feat/3-z": {"number": 91, "state": "OPEN"}}}))
+
+    def test_user_bars_are_appended_after_the_wave_bar(self):
+        self.seed_wave()
+        self.set_progress(self.BARS)
+        before = len(gh_calls())
+        p = run_wave("agents", "--bars", cwd=Z)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout,
+                         "wave ▓▓▓▓░░░░ 1/2 (merged) · Paper base ▓▓▓▓▓▓▓▓ 27/27 (all verified)"
+                         " · variants ▓░░░░░░░ 5/75 (GLM 4 running)\n", p.stdout)
+        self.assertEqual(len(gh_calls()), before, "the progress file is local; gh is never called")
+
+    def test_user_bars_render_without_a_wave_roster(self):
+        self.set_progress(self.BARS)  # no WAVES file at all: the user's bars go out alone
+        p = run_wave("agents", "--bars", cwd=Z)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout,
+                         "Paper base ▓▓▓▓▓▓▓▓ 27/27 (all verified) · variants ▓░░░░░░░ 5/75 (GLM 4 running)\n",
+                         p.stdout)
+
+    def test_progress_path_resolves_against_the_repo_root(self):
+        (Z / "docs").mkdir()
+        self.set_progress(self.BARS)  # relative: the repo root, never the worktree cwd
+        p = run_wave("agents", "--bars", cwd=Z / "docs")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("Paper base", p.stdout, p.stdout)
+        home = Path(os.environ.get("HOME", str(TMP)))
+        saved = os.environ.get("HOME")
+        os.environ["HOME"] = str(TMP)  # `~` expands inside the sandbox, never the developer's home
+        try:
+            (TMP / "user-progress-home.json").write_text(self.BARS)
+            cfg = json.loads((Z / ".wave.json").read_text())
+            cfg["progress"] = "~/user-progress-home.json"
+            (Z / ".wave.json").write_text(json.dumps(cfg))
+            p = run_wave("agents", "--bars", cwd=Z)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("Paper base", p.stdout, p.stdout)
+        finally:
+            if saved is not None:
+                os.environ["HOME"] = saved
+            else:
+                os.environ.pop("HOME", None)
+
+    def test_a_missing_or_broken_progress_file_changes_nothing(self):
+        self.seed_wave()
+        self.set_progress(self.BARS)
+        self.assertIn("Paper base", run_wave("agents", "--bars", cwd=Z).stdout)
+        self.set_progress(None)  # the key absent: the wave bar alone
+        p = run_wave("agents", "--bars", cwd=Z)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout, "wave ▓▓▓▓░░░░ 1/2 (merged)\n", p.stdout)
+        self.set_progress("{not json")  # a broken file: the wave bar alone
+        p = run_wave("agents", "--bars", cwd=Z)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout, "wave ▓▓▓▓░░░░ 1/2 (merged)\n", p.stdout)
+        (Z / "progress.json").unlink()  # the file absent, key present: still the wave bar alone
+        p = run_wave("agents", "--bars", cwd=Z)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout, "wave ▓▓▓▓░░░░ 1/2 (merged)\n", p.stdout)
+        self.assertEqual(p.stderr, "")
+
+    def test_an_invalid_user_bar_is_skipped_and_the_rest_render(self):
+        bars = json.dumps({"bars": [
+            {"done": 1, "total": 5},                           # no label: skipped
+            {"label": "text done", "done": "1", "total": 5},   # done not an int: skipped
+            {"label": "zero total", "done": 1, "total": 0},    # total <= 0: skipped
+            {"label": "bool done", "done": True, "total": 5},  # bool is not an int here: skipped
+            {"label": "wrapped\nlabel", "done": 2, "total": 5},  # newline flattened, renders
+            {"label": "kept", "done": 1, "total": 5, "note": "ok\nstill ok"},  # note flattened, renders
+        ]})
+        self.set_progress(bars)
+        p = run_wave("agents", "--bars", cwd=Z)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout,
+                         "wrapped label ▓▓▓░░░░░ 2/5 · kept ▓▓░░░░░░ 1/5 (ok still ok)\n", p.stdout)
+
+    def test_the_guarantees_table_pins_the_user_bars(self):
+        row = next(r for r in wave.GUARANTEES if "own progress bars" in r[0])
+        self.assertTrue(row[3], "the promise is pinned by a test (this class)")
+        self.assertIn("only reads it", row[0], "the setwave never writes the progress file")
+        self.assertIn("never gh", row[0], "the local-only rule is part of the promise")
+
+
 if __name__ == "__main__":
     unittest.main()
