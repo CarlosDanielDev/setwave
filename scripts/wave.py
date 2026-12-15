@@ -38,6 +38,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -89,6 +90,10 @@ TOKENS = ".setwave-tokens.jsonl"  # the agent's usage lines ({"at", "tokens"} cu
 RETRY_CEILING = 3
 # more parallel agents than this once hit the API rate limit and left a half-extracted crate in the shared cargo cache
 MAX_BATCH = 6
+# the read commands gather their per-repo / per-PR facts through a thread pool capped here: the work is
+# subprocesses (gh, git), so the threads only overlap the waits — output and ordering stay the serial command's (#167)
+DATA_WORKERS = 8
+REPO_LOCK = threading.RLock()  # guards Repo._cache/_tokens and the lazy fills of the checkout scan (reentrant: Repo.get's constructor reaches _env under it)
 # the agent skills a handoff names when the repo declares and detects none (`phases.agent_skills` in .wave.json wins)
 # (the plugin ships the `setwave:*` ones; the rest are host-only and the prompt says to use them only if present)
 DEFAULT_SKILLS = ["setwave:caveman (ultra)", "setwave:ponytail", "setwave:architecture-designer",
@@ -163,19 +168,40 @@ def save_registry(reg: dict) -> None:
     REGISTRY.write_text(json.dumps(reg, indent=2, sort_keys=True) + "\n")
 
 
+_CHECKOUT_SCANS: dict[str, dict[str, tuple[str, Path]]] = {}  # search path -> {dir name: (slug, resolved path)}, per process
+
+
+def scan_checkouts(base: str) -> dict[str, tuple[str, Path]]:
+    """Every checkout directly under one search path, `{dir name: (its slug, resolved path)}` — scanned once
+    per process: `find_checkouts` used to re-run `git remote get-url origin` for every directory on every
+    lookup, and the parallel commands reach it many times at once (#167). `clone_repo` drops the cache, so
+    a checkout it creates is found like any other."""
+    got = _CHECKOUT_SCANS.get(base)
+    if got is None:
+        with REPO_LOCK:
+            got = _CHECKOUT_SCANS.get(base)
+            if got is None:
+                got = {}
+                root = Path(base).expanduser()
+                if root.exists():
+                    for d in sorted(root.iterdir()):
+                        if not (d / ".git").is_dir():
+                            continue
+                        ok, url = sh_ok(["git", "remote", "get-url", "origin"], cwd=d)
+                        slug = slug_of_url(url) if ok else None
+                        if slug:
+                            got[d.name] = (slug, d.resolve())
+                _CHECKOUT_SCANS[base] = got
+    return got
+
+
 def find_checkouts(reg: dict, slug: str) -> list[Path]:
     """Every checkout under the search paths whose origin is slug, sorted: [0] is the one the registry takes."""
     found = []
     for base in reg["search_paths"]:
-        root = Path(base).expanduser()
-        if not root.exists():
-            continue
-        for d in sorted(root.iterdir()):
-            if not (d / ".git").is_dir():
-                continue
-            ok, url = sh_ok(["git", "remote", "get-url", "origin"], cwd=d)
-            if ok and slug_of_url(url) == slug:
-                found.append(d.resolve())
+        for _name, (here, path) in scan_checkouts(base).items():
+            if here == slug:
+                found.append(path)
     return found
 
 
@@ -214,6 +240,7 @@ def clone_repo(reg: dict, slug: str) -> Path:
         raise SystemExit(f"{dest} is a shallow clone: worktrees, `merge-tree` and `--merged` need history — "
                          "remove it and clone again without --depth")
     print(f"cloned {slug} into {dest}", file=sys.stderr)
+    _CHECKOUT_SCANS.clear()  # the scan is per process: a checkout this clone created must be found by the next one
     return dest
 
 
@@ -225,6 +252,12 @@ def not_cloned(reg: dict, slug: str) -> str:
 
 # ---------------------------------------------------------------- repo
 
+def endpoint_missing(msg: str) -> bool:
+    """Whether a gh failure names the route, not the network: GitHub answered 404/422 (`not found` style),
+    so the endpoint itself is unsupported — safe to stop asking it for the rest of the process (#167)."""
+    return bool(re.search(r"HTTP 404|HTTP 422|not found", msg, re.I))
+
+
 class Repo:
     _cache: dict[str, "Repo"] = {}
     _tokens: dict[str, str] = {}
@@ -232,26 +265,31 @@ class Repo:
     @classmethod
     def get(cls, slug: str, read: bool = False) -> "Repo":
         """The repo for a slug. `read=True` is for commands that only look: a repo with no checkout is
-        `not cloned` (an error naming the commands that fix it), and nothing is cloned or registered."""
-        if slug not in cls._cache:
-            reg = load_registry()
-            entry = reg["repos"].get(slug, {})
-            if "path" not in entry or not Path(entry["path"]).exists():
-                found = find_checkouts(reg, slug)
-                if found:
-                    entry["path"] = str(found[0])
-                    if len(found) > 1:
-                        print(f"{slug}: {len(found)} checkouts — using {found[0]}, also at "
-                              f"{', '.join(map(str, found[1:]))}; the registry keeps this one")
-                elif read:
-                    raise SystemExit(not_cloned(reg, slug))
-                else:
-                    entry["path"] = str(clone_repo(reg, slug))
-                if not read:
+        `not cloned` (an error naming the commands that fix it), and nothing is cloned or registered.
+        The parallel commands reach here from several threads at once: the lookup may repeat its work
+        on a race, but only one instance per slug ever lands in the cache (#167)."""
+        got = cls._cache.get(slug)
+        if got is not None:
+            return got
+        reg = load_registry()
+        entry = reg["repos"].get(slug, {})
+        if "path" not in entry or not Path(entry["path"]).exists():
+            found = find_checkouts(reg, slug)
+            if found:
+                entry["path"] = str(found[0])
+                if len(found) > 1:
+                    print(f"{slug}: {len(found)} checkouts — using {found[0]}, also at "
+                          f"{', '.join(map(str, found[1:]))}; the registry keeps this one")
+            elif read:
+                raise SystemExit(not_cloned(reg, slug))
+            else:
+                entry["path"] = str(clone_repo(reg, slug))
+            if not read:
+                with REPO_LOCK:  # the parallel commands reach the write mode too: one registry write at a time
                     reg["repos"][slug] = entry
                     save_registry(reg)
-            cls._cache[slug] = cls(slug, entry)
-        return cls._cache[slug]
+        with REPO_LOCK:  # the constructor gh's for the base: once, under the lock, never duplicated
+            return cls._cache.setdefault(slug, cls(slug, entry))
 
     @classmethod
     def from_cwd(cls, path: str | None = None) -> "Repo":
@@ -292,6 +330,8 @@ class Repo:
         self._pr_states: dict[str, dict] | None | bool = False  # False: not asked yet; None: gh failed
         self._pr_full = False  # the list filled PR_LIST_LIMIT: a branch it does not name is asked for alone
         self._pr_heads: dict[str, dict | None] = {}
+        self._no_deps = False  # the blocked_by endpoint answered "not found": unsupported here, asked once per process
+        self._no_parent = False  # the parent endpoint: the same, so one unsupported answer is never re-asked per issue
 
     def _load_cfg(self) -> None:
         """`.wave.json` as origin/<base> has it, the tree every worktree is cut from: the main checkout is
@@ -311,9 +351,10 @@ class Repo:
     def _env(self) -> dict:
         env = dict(os.environ)
         if self.account:
-            if self.account not in Repo._tokens:
-                Repo._tokens[self.account] = token_of(self.slug, self.account)
-            env["GH_TOKEN"] = Repo._tokens[self.account]
+            with REPO_LOCK:
+                if self.account not in Repo._tokens:
+                    Repo._tokens[self.account] = token_of(self.slug, self.account)
+                env["GH_TOKEN"] = Repo._tokens[self.account]
         return env
 
     # -- gh / git for this repo
@@ -510,17 +551,30 @@ class Repo:
         return self.api(f"repos/{self.slug}/issues/{n}/sub_issues?per_page=100", paginate=True) or []
 
     def blocked_by(self, n: int) -> list[dict]:
-        ok, _ = self.gh_ok(["api", f"repos/{self.slug}/issues/{n}/dependencies/blocked_by"])
-        if not ok:
+        """The issues blocking `n`, from the paginated endpoint directly: the cheap probe this used to make
+        before the real call doubled every read (#167). An endpoint GitHub does not support (404/422, "not
+        found" style) is asked once per repo and process, then answers `[]` like the probe did; any other
+        gh failure is "absent" too, exactly as before."""
+        if self._no_deps:
             return []
-        return self.api(f"repos/{self.slug}/issues/{n}/dependencies/blocked_by?per_page=100", paginate=True) or []
+        try:
+            return self.api(f"repos/{self.slug}/issues/{n}/dependencies/blocked_by?per_page=100", paginate=True) or []
+        except SystemExit as e:
+            if endpoint_missing(str(e)):
+                self._no_deps = True
+            return []
 
     def parent(self, n: int) -> dict | None:
-        """The issue's parent (the sub-issue API's read end), or None when it has none — or the server has no such endpoint."""
-        ok, _ = self.gh_ok(["api", f"repos/{self.slug}/issues/{n}/parent"])
-        if not ok:
+        """The issue's parent (the sub-issue API's read end), or None when it has none — or the server has no
+        such endpoint. The unsupported endpoint is asked once per repo and process (#167), like `blocked_by`."""
+        if self._no_parent:
             return None
-        return self.api(f"repos/{self.slug}/issues/{n}/parent")
+        try:
+            return self.api(f"repos/{self.slug}/issues/{n}/parent")
+        except SystemExit as e:
+            if endpoint_missing(str(e)):
+                self._no_parent = True
+            return None
 
     def open_prs(self) -> list[dict]:
         if self._prs is None:
@@ -1349,9 +1403,9 @@ def with_done_when(body: str, items: str) -> str:
 def candidates(nodes: dict[str, dict]) -> list[dict]:
     out = []
     open_leaves = [nd for nd in sorted(leaves(nodes), key=lambda d: (d["repo"], d["number"])) if nd["issue"]["state"] == "open"]
-    for nd in open_leaves:
-        Repo.get(nd["repo"]).open_prs()  # warm the per-repo PR cache once, serially
-    with ThreadPoolExecutor(max_workers=12) as pool:
+    leaf_repos = sorted({nd["repo"] for nd in open_leaves})
+    with ThreadPoolExecutor(max_workers=min(DATA_WORKERS, len(leaf_repos)) or 1) as pool:
+        list(pool.map(lambda s: Repo.get(s).open_prs(), leaf_repos))  # warm the per-repo PR cache once, in parallel (#167)
         blocked = list(pool.map(lambda nd: Repo.get(nd["repo"]).blocked_by(nd["number"]), open_leaves))
     for nd, bl in zip(open_leaves, blocked):
         iss = nd["issue"]
@@ -1631,10 +1685,22 @@ def every_seconds(s: str) -> float:
     return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
 
 
+def agent_rows(default: Repo, transcripts: str | None = None) -> list[dict]:
+    """One worktree_state per issue worktree, in parallel up to DATA_WORKERS (#167): each row reads git and
+    gh, so the waits overlap. The repo's PR states are asked once BEFORE the pool — the single `gh pr list`
+    every row's `pr_of` reads — where N first reads would race N identical calls. The rows keep
+    `issue_worktrees`' order; the printers sort by issue."""
+    wts = issue_worktrees(default)
+    if wts:
+        default.pr_states()
+    with ThreadPoolExecutor(max_workers=min(DATA_WORKERS, len(wts)) or 1) as pool:
+        return list(pool.map(lambda t: worktree_state(default, t[0], t[1], t[2], transcripts=transcripts), wts))
+
+
 def stalled_agents(default: Repo, rows: list[dict] | None = None, transcripts: str | None = None) -> list[dict]:
     """Worktree records whose agent is stalled or likely dead — what --check reports and --watch waits for."""
     if rows is None:
-        rows = [worktree_state(default, wt, br, n, transcripts=transcripts) for wt, br, n in issue_worktrees(default)]
+        rows = agent_rows(default, transcripts)
     return [r for r in rows if agent_verdict(r) in ("stalled", "likely dead")]
 
 
@@ -1680,14 +1746,15 @@ def note_pr_states(slug: str, states: dict[str, dict] | None) -> None:
     if states is None:
         return
     try:
-        cache = {}
-        try:
-            cache = json.loads(PR_CACHE.read_text())
-        except (OSError, ValueError):
-            pass
-        cache[slug] = {b: {"number": p["number"], "state": p["state"]} for b, p in states.items()}
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        PR_CACHE.write_text(json.dumps(cache))
+        with REPO_LOCK:  # the parallel commands reach here from several threads: the read-modify-write is one at a time
+            cache = {}
+            try:
+                cache = json.loads(PR_CACHE.read_text())
+            except (OSError, ValueError):
+                pass
+            cache[slug] = {b: {"number": p["number"], "state": p["state"]} for b, p in states.items()}
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            PR_CACHE.write_text(json.dumps(cache))
     except OSError:
         pass
 
@@ -2133,16 +2200,23 @@ def cmd_epics(default: Repo | None, a):
         r = Repo.from_cwd(a.repo)
         found = [epic_stats(r, iss) for iss in epics_of(r)]
     else:
-        found = []
-        for slug in sorted(load_registry()["repos"]):
+        def scan(slug: str) -> tuple[list[dict], str | None]:
             try:  # one stale checkout or unreadable repo must not blind the whole overview: name it, move on
                 r = Repo.get(slug, True)
-                found += [epic_stats(r, iss) for iss in epics_of(r)]
+                return [epic_stats(r, iss) for iss in epics_of(r)], None
             except SystemExit as e:
                 why = str(e).strip().splitlines()[-1] if str(e).strip() else str(e)
                 if why.startswith(f"{slug}: not cloned"):  # the message already names the slug; any other error keeps its own text
                     why = why.removeprefix(f"{slug}: ")
-                print(f"skip {slug}: {why}", file=sys.stderr)
+                return [], f"skip {slug}: {why}"
+        slugs = sorted(load_registry()["repos"])
+        got = []
+        with ThreadPoolExecutor(max_workers=DATA_WORKERS) as pool:  # the repos' data is fetched in parallel (#167)
+            got = list(pool.map(scan, slugs))
+        for _rows, skip in got:  # every skip prints after the phase, in the slugs' alphabetical order
+            if skip:
+                print(skip, file=sys.stderr)
+        found = [s for rows, _skip in got for s in rows]
     found.sort(key=lambda s: (-s["ready"], s["repo"], s["number"]))
     if a.json:
         print(json.dumps(found, indent=2))
@@ -2396,44 +2470,52 @@ def classify_checks(repo: Repo, checks_error: bool, checks: dict) -> tuple[str |
 
 def verify_one(repo: Repo, pr: dict, epic_nodes: dict | None = None) -> dict:
     head = pr["headRefName"]
-    repo.git(["fetch", "-q", "origin", head])
-    body = pr.get("body") or ""
-    commits = repo.git(["log", "--format=%B", f"origin/{repo.base}..origin/{head}"])
-    attribution = bool(ATTRIBUTION.search(body + commits))
-    touched = []
-    if repo.protected:
-        diff = repo.git(["diff", "--name-only", f"origin/{repo.base}...origin/{head}", "--"] + repo.protected)
-        touched = [l for l in diff.splitlines() if l.strip()]
-    n_issue = next((int(num) for _, num in CLOSES.findall(body)), None)
-    # the version bump belongs to the owner's release ritual (a PR titled `Release ...`, as #49 was): any
-    # other PR that moves the manifest version line is refused, however correct the number it carries
-    version_bumps = [] if (pr.get("title") or "").startswith("Release") else manifest_version_changes(repo, head)
-    checks = repo.pr_checks(pr["number"])
-    checks_error = checks is None
-    if checks_error:
-        checks = {}
-    ci_word, bad = classify_checks(repo, checks_error, checks)
-    no_ci = ci_word == "NO-CI"
-    # sibling issues that cite a file this PR touched: the next wave inherits this change
-    touched_files = repo.git(["diff", "--name-only", f"origin/{repo.base}...origin/{head}"]).split()
-    siblings = []
-    for nd in (epic_nodes or {}).values():
-        iss = nd["issue"]
-        if nd["children"] or iss["state"] != "open" or (n_issue and nd["number"] == n_issue and nd["repo"] == repo.slug):
-            continue
-        cited = [f for f in touched_files if f in (iss.get("body") or "")]
-        if cited:
-            siblings.append({"issue": nd["key"], "files": cited})
-    contradictions = []
-    m_branch = re.search(r"/(\d+)-", head)
-    if n_issue and m_branch and int(m_branch.group(1)) != n_issue:
-        contradictions.append(f"branch says #{m_branch.group(1)}, body closes #{n_issue}")
-    if n_issue:
-        if repo.sub_issues(n_issue):
-            contradictions.append(f"#{n_issue} is a parent, not a leaf: a PR must close a leaf")
-        open_bl = [b for b in repo.blocked_by(n_issue) if b["state"] == "open"]
-        if open_bl:
-            contradictions.append(f"#{n_issue} still blocked by " + ", ".join(f"#{b['number']}" for b in open_bl) + ": merging it would break the dependency order")
+    # the fetch starts first, and the gh reads that do not need it run while it downloads (#167): every
+    # future is collected exactly where the serial read sat, so a failure surfaces in the same order as
+    # before — the fetch first, then the diffs, then the gh reads
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        fetching = pool.submit(repo.git, ["fetch", "-q", "origin", head])
+        body = pr.get("body") or ""
+        n_issue = next((int(num) for _, num in CLOSES.findall(body)), None)
+        checks_f = pool.submit(repo.pr_checks, pr["number"])
+        subs_f = pool.submit(repo.sub_issues, n_issue) if n_issue else None
+        bl_f = pool.submit(repo.blocked_by, n_issue) if n_issue else None
+        fetching.result()
+        commits = repo.git(["log", "--format=%B", f"origin/{repo.base}..origin/{head}"])
+        attribution = bool(ATTRIBUTION.search(body + commits))
+        touched = []
+        if repo.protected:
+            diff = repo.git(["diff", "--name-only", f"origin/{repo.base}...origin/{head}", "--"] + repo.protected)
+            touched = [l for l in diff.splitlines() if l.strip()]
+        # the version bump belongs to the owner's release ritual (a PR titled `Release ...`, as #49 was): any
+        # other PR that moves the manifest version line is refused, however correct the number it carries
+        version_bumps = [] if (pr.get("title") or "").startswith("Release") else manifest_version_changes(repo, head)
+        checks = checks_f.result()
+        checks_error = checks is None
+        if checks_error:
+            checks = {}
+        ci_word, bad = classify_checks(repo, checks_error, checks)
+        no_ci = ci_word == "NO-CI"
+        # sibling issues that cite a file this PR touched: the next wave inherits this change
+        touched_files = repo.git(["diff", "--name-only", f"origin/{repo.base}...origin/{head}"]).split()
+        siblings = []
+        for nd in (epic_nodes or {}).values():
+            iss = nd["issue"]
+            if nd["children"] or iss["state"] != "open" or (n_issue and nd["number"] == n_issue and nd["repo"] == repo.slug):
+                continue
+            cited = [f for f in touched_files if f in (iss.get("body") or "")]
+            if cited:
+                siblings.append({"issue": nd["key"], "files": cited})
+        contradictions = []
+        m_branch = re.search(r"/(\d+)-", head)
+        if n_issue and m_branch and int(m_branch.group(1)) != n_issue:
+            contradictions.append(f"branch says #{m_branch.group(1)}, body closes #{n_issue}")
+        if n_issue:
+            if subs_f.result():
+                contradictions.append(f"#{n_issue} is a parent, not a leaf: a PR must close a leaf")
+            open_bl = [b for b in bl_f.result() if b["state"] == "open"]
+            if open_bl:
+                contradictions.append(f"#{n_issue} still blocked by " + ", ".join(f"#{b['number']}" for b in open_bl) + ": merging it would break the dependency order")
     # GitHub closes every ref a closing keyword names in the body *or in any commit message* once the PR merges
     log = repo.git(["log", "--format=%h%x1f%B%x1e", f"origin/{repo.base}..origin/{head}"])
     texts = [("body", body)] + [("commit " + h, msg) for h, _, msg in (c.strip().partition("\x1f") for c in log.split("\x1e")) if h]
@@ -2893,7 +2975,11 @@ def cmd_verify(default: Repo | None, a):
     if a.epic:
         er, en = parse_ref(a.epic, default)
         nodes = tree(er, en)
-    results = [verify_one(r, p, nodes) for r, p in select_prs(default, a.prs, a.epic)]
+    pairs = select_prs(default, a.prs, a.epic)
+    # the PRs verify in parallel (#167): pool.map keeps the selection's order, so the rows, the `--json`
+    # shape and the exit code are exactly the serial command's — nothing prints from a thread
+    with ThreadPoolExecutor(max_workers=min(DATA_WORKERS, len(pairs)) or 1) as pool:
+        results = list(pool.map(lambda t: verify_one(t[0], t[1], nodes), pairs))
     if not results:
         print("nothing to verify: no open PR matched"); sys.exit(1)
     if a.json:
@@ -3727,9 +3813,13 @@ def parent_charge(ok: bool, out: str) -> tuple[bool, str | None]:
     """has_parent from the sub-issue read end, with the one failure lint must name (#146 review): a 404
     is GitHub itself saying "no parent" — `gh: HTTP 404: Not Found …`, the fake gh's `(HTTP 404)` — but
     any other failure (auth, network, a server without the endpoint) is a read that did not happen, so
-    the `Parent:` charge of a nested leaf is dropped unheard. Returns (has_parent, warning or None)."""
+    the `Parent:` charge of a nested leaf is dropped unheard. A read that succeeds with no parent on it
+    (an empty body, a JSON `null`) says "no parent" too. Returns (has_parent, warning or None)."""
     if ok:
-        return True, None
+        try:
+            return (False, None) if not out.strip() or json.loads(out) is None else (True, None)
+        except ValueError:
+            return True, None
     if "HTTP 404" in out:
         return False, None
     return False, ("the parent read failed (not a 404) — a nested leaf may be missing its "
@@ -4201,7 +4291,7 @@ def cmd_agents(default: Repo | None, a):
                 if once and bad:
                     raise SystemExit(1)
             time.sleep(interval)
-    rows = [worktree_state(default, wt, br, n, transcripts=transcripts) for wt, br, n in issue_worktrees(default)]
+    rows = agent_rows(default, transcripts)
     if getattr(a, "check", False):
         bad = stalled_agents(default, rows=rows)
         if not bad:
@@ -4698,6 +4788,10 @@ GUARANTEES = [
     ("seat progress is visible without running any command once armed (#116): `agents --line` renders `setwave: N working · N stalled · N done(#PR) · N dead` (one line, < 120 chars, exit 0 always) from local stamps/state alone — never gh, never a Repo, never a registry write, the empty line outside a wave repo — its done bucket is the PR cache every `pr_states()` refreshes, the chaining statusLine snippet ships in statusline/README.md (dispatch prints it, `init --yes` and `hooks install` offer it, never replacing the user's own), the SKILL mandates the chat seat table at every agent event, and every spawn is named wave-<N> so the host's native rows render", "cmd_agents --line / main <- seat_line <- pr cache; statusline/README.md; skills/wave/SKILL.md; tests/test_progress_bar.py", "`wave agents --line` in a wave repo, outside one and with no seats; dispatch prints the segment and the wave-<N> naming; the Docs tests fail if the SKILL mandate, the README or the guarantee leave", True),
     (WAVE_BAR_RULE + ": `agents --bars` renders `wave ▓▓▓▓░░░░ 2/4 (merged)` (#148) from the roster `dispatch` records in waves.json, counted against the PR cache — never gh, never a Repo, never a write, empty line and exit 0 outside a wave repo, with no roster or on a broken one; `--line --bars` print both lines in one process, `bar()` fills `round(8 * done / total)` capped at the 8 cells and omits the bar when total = 0", "cmd_dispatch -> note_wave; main --bars / bars_line <- wave_roster, pr_cache; statusline/README.md; tests/test_progress_bar.py", "`wave agents --bars` in a wave repo, outside one, with no roster and with a broken one; dispatch prints the `--line --bars` command; the Docs tests fail if the README or the guarantee leave", True),
     ("the owner's own progress bars render on `agents --bars` (#149): `.wave.json` `progress` names a JSON file the orchestrator edits by hand — the setwave only reads it, never writes it, never gh; each `bars` entry renders with the same `bar()` after the wave bar, ` · `-separated, alone when no wave roster exists; a bar without a label, a non-integer done/total, or total <= 0 is skipped, newlines in label/note are flattened, a relative path resolves against the repo root and `~` expands, and a missing or broken file changes nothing (exit 0)", "bars_line -> user_bars; main --bars; statusline/README.md; docs/decisions/010", "tests/test_progress_bar.py: the two user bars after the wave bar; user bars alone without a roster; the relative path against the repo root and `~`; a missing/broken file changing nothing; an invalid bar skipped and newlines flattened; the Docs tests fail if the README or the guarantee leave", True),
+    # the data path reads in parallel (#167): the output is the serial command's, byte for byte
+    ("verify reads its PRs through a pool capped at DATA_WORKERS, and each PR's fetch overlaps its gh reads, yet every row, the `--json` shape and the exit code stay exactly the serial command's — nothing prints from a thread", "cmd_verify, verify_one", "tests/test_perf.py: reversed completion order still prints in the selection's order; the worker cap held; the exit code is the serial one", True),
+    ("epics scans the registry's repos in parallel and its stderr skip lines still leave one per repo in alphabetical slug order after the phase, whatever order the reads finished in; find_checkouts' walk is cached per search path per process, so two lookups (misses included) run `git remote get-url origin` once, and a checkout `clone_repo` creates is still found (the cache drops)", "cmd_epics, scan_checkouts <- find_checkouts, clone_repo", "tests/test_perf.py: skip slugs alphabetical under a reversed-completion fake; two lookups and two not-cloned misses walk the search path once", True),
+    ("next, agents and verify read in parallel without re-asking GitHub: candidates warm one `open_prs` per repo before their blocked_by reads; agents ask the PR states once BEFORE its pool and print rows sorted by issue; blocked_by and parent call the paginated endpoint directly — one gh call per issue — and an endpoint GitHub answers `not found` for is asked once per repo and process, while any other gh failure stays absent/unknown as before", "candidates, agent_rows <- cmd_agents, blocked_by, parent", "tests/test_perf.py: one open-PR query per repo; one `gh pr list` warms the agents pool and the rows print sorted by issue; one gh call per issue and zero after the not-found answer (FAKE_GH_NO_DEPS)", True),
 ]
 
 

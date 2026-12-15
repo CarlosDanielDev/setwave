@@ -25,6 +25,9 @@ With FAKE_GH_PR_CREATE=1, `pr create -R o/r ...` answers the new PR's URL: logge
 With FAKE_GH_MERGE=1, `pr merge N -R o/r` answers that it merged: logged, never sent.
 With FAKE_GH_TOKEN=fail|two|empty, `auth token` fails (the stale token still hits stdout, the
 reason goes to stderr) / prints two lines on stdout / prints nothing on stdout (issue #27).
+With FAKE_GH_NO_DEPS=1, the blocked_by and parent api routes answer 404 like an API without
+those endpoints (issue #167): without it they answer [] / null for an issue that has no
+blockers / no parent, fixture or not — GitHub itself does.
 """
 import json
 import os
@@ -120,7 +123,19 @@ def main(args: list[str]) -> int:
                 return 0  # a write a test let through (wave adopt's POSTs): logged above, never sent
             print(f"fake gh: refusing {method} {path}", file=sys.stderr)
             return 97
-        return answer(path.split("?")[0].strip("/").replace("/", "_") + ".json", slurp="--slurp" in args)
+        # like GitHub itself: the endpoint exists, so an issue with no blockers / no parent answers [] / null
+        # (fixture or not). FAKE_GH_NO_DEPS=1 stands in for an API without these routes: 404, like gh prints.
+        if os.environ.get("FAKE_GH_NO_DEPS") and ("dependencies/blocked_by" in path or path.rstrip("/").endswith("/parent")):
+            print("fake gh: Not Found (HTTP 404)", file=sys.stderr)
+            return 1
+        name = path.split("?")[0].strip("/").replace("/", "_") + ".json"
+        if not name.endswith(("dependencies_blocked_by.json", "_parent.json")):
+            return answer(name, slurp="--slurp" in args)
+        f = FIXTURES / name
+        if f.exists():
+            return answer(name, slurp="--slurp" in args)
+        print("[]" if "dependencies_blocked_by" in name else "null")
+        return 0
     if args[:2] == ["pr", "list"]:
         name = per_repo(args, f"pr_list_{args[args.index('--state') + 1]}")
         if "--head" in args:  # `--head b` is GitHub's own filter: only that branch's PRs come back
