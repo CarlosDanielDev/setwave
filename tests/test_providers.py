@@ -422,6 +422,26 @@ class DispatchAndDoctor(unittest.TestCase):
         self.assertRegex(p.stdout, r"✗ provider for `judge` is installed: PROVIDER-NOT-FOUND")
 
 
+class Docs(unittest.TestCase):
+    REPO = WAVE.parent.parent
+
+    def test_the_readme_matrix_is_honest(self):
+        text = (self.REPO / "README.md").read_text()
+        self.assertIn("## Any provider", text)
+        for part in ("verified locally", "**custom**", "the prompt is the only barrier", "`wave providers",
+                     "`wave spawn <issue>`", "`wave spawn --judge <PR>", "native install", "no row was run end-to-end"):
+            self.assertIn(part, text, part)
+        for name in wave.PROVIDERS:
+            self.assertIn(f"| `{name}` |", text, f"the matrix has a row for {name}")
+
+    def test_the_skill_keeps_the_native_path_and_adds_the_neutral_one(self):
+        text = (self.REPO / "skills" / "wave" / "SKILL.md").read_text()
+        self.assertIn("## Hosts and providers", text)
+        for part in ("wave spawn <N>", "wave spawn --judge <PR>", "spawn **the plugin's `judge` agent per PR**",
+                     "one `Agent` (general-purpose) per prompt file", ".progress.log"):
+            self.assertIn(part, text, part)
+
+
 class Pinned(unittest.TestCase):
     def test_the_new_contracts_are_guarantee_rows_pinned_by_a_test(self):
         for needle in ("PROVIDER-UNKNOWN", "wave spawn <issue>", "wave spawn --judge", "AI attribution of any provider"):

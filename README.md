@@ -110,6 +110,31 @@ The last status comment on the epic is the paper trail. `wave epics` is the sing
 
 Conflicts are resolved by merging the base branch *into* the PR's branch and pushing normally. Never a force push. Never `--auto`. `wave resolve <PR>` does that in the PR's worktree: a clean merge is gated and pushed, and the PR gets a comment naming the base SHA; a conflicting one is left in place with each file's line ranges, for you to resolve and hand back with `wave resolve <PR> --continue`, which refuses leftover conflict markers. A dirty worktree is refused, never stashed.
 
+## Any provider
+
+The Claude Code plugin stays the native install: there `/setwave:wave` spawns its own agents and the plugin's read-only `judge` agent, and nothing in this section is needed. Everywhere else — Codex, OpenCode, Cursor, a plain shell — the same loop runs through two commands: `wave spawn <issue>` runs the implementer CLI headless in the issue's worktree on its dispatch prompt (output streamed, exit code propagated, `--dry-run` / `--json` print the argv and run nothing, `--provider` / `--model` override), and `wave spawn --judge <PR> [--since]` renders the judge prompt, runs the judge CLI and validates its verdict with the same kernel check `merge` uses — exit 0 only on a valid, non-blocking verdict. `wave providers [--json]` shows what is installed and what each role resolves to.
+
+| Provider | Status | Implementer (headless) | Judge read-only barrier |
+|---|---|---|---|
+| `claude` | verified locally: flags read off `--help` of 2.1.347 | `claude -p <prompt> --permission-mode acceptEdits --allowedTools Bash,Edit,Write,Read,Grep,Glob` | tool allow-list: `--tools Read,Grep,Glob` — no write tool; setwave writes its stdout to the verdict file |
+| `codex` | verified locally: codex-cli 0.128.0 | `codex exec -C <worktree> -s workspace-write --add-dir <git dir> --add-dir <handoffs> -c sandbox_workspace_write.network_access=true -` (prompt on stdin) | OS sandbox: `-s read-only`; the verdict comes back as the last message (`-o <verdict file>`) |
+| `opencode` | verified locally: v2.5.1 | `opencode run --auto <prompt>` | **none — the prompt is the only barrier**; runs only with `--unsafe-judge` |
+| `cursor-agent` | verified locally: 2025.09.12 | `cursor-agent -p --output-format text --force <prompt>` | **none — the prompt is the only barrier**; runs only with `--unsafe-judge` |
+| anything else (Gemini CLI, Copilot CLI, aider, amp, crush, goose, …) | **custom** — no preset ships, since none of them could be checked here | `"providers": {"mine": {"command": ["mine", "run", "{prompt}"]}}` | **none — the prompt is the only barrier**; runs only with `--unsafe-judge` |
+
+"Verified locally" means each flag was read off the installed CLI's own `--help`; no row was run end-to-end with a real prompt by the test suite (it runs fake CLIs). No preset passes a `--dangerously-*` flag; `opencode --auto` and `cursor-agent --force` are those CLIs' least permissive headless modes that still let the agent run the gate, and the judge never gets them. A judge reads an untrusted diff: on a CLI with no read-only switch it would read it with write and shell tools held back by its prompt alone, so `wave spawn --judge` refuses one (`PROVIDER-JUDGE-UNSAFE`) unless you pass `--unsafe-judge`, and `auto` never picks one for the judge.
+
+Configure per role in `.wave.json` or the registry entry:
+
+```json
+{"providers": {"implementer": "codex", "judge": "claude:sonnet",
+               "mine": {"command": ["mine", "exec", "--model", "{model}", "{prompt}"]}}}
+```
+
+A role is `"name"`, `"name:model"` (`"opencode:anthropic/claude-sonnet-4"`) or `{"name": ..., "model": ...}`; without one it is `auto` — the host the command runs inside (by its env: `CLAUDECODE`, `CODEX_THREAD_ID`, `OPENCODE`, `CURSOR_AGENT`; only the first was seen live, the others were read off the installed binaries), else the first installed of claude, codex, opencode, cursor-agent. A custom command is an argv list (never a shell string) with only `{prompt}`, `{model}`, `{worktree}`; without `{prompt}` the prompt goes on stdin. Errors refuse early by name: `PROVIDER-UNKNOWN`, `PROVIDER-NOT-FOUND`, `PROVIDER-NONE`, `PROVIDER-INVALID`, `PROVIDER-PLACEHOLDER`, `PROVIDER-NO-MODEL`, `PROVIDER-JUDGE-UNSAFE`; `wave doctor` marks a configured provider that is not installed ✗. `dispatch` stamps the resolved provider and model; `spawn` runs the stamped one.
+
+Known limits outside Claude Code: progress milestones go to `../<repo>-handoffs/<N>.progress.log` (the agent appends; `wave agents` shows the last line), since only Claude Code has `SendMessage`; `wave agents --transcripts` reads only the Claude Code transcript layout (several dirs allowed) — codex sessions are not keyed by worktree and opencode keeps them in sqlite, so a thinking agent on those reads by its files and processes only; a judge on opencode, cursor-agent or a custom CLI is held read-only by its prompt alone (hence `--unsafe-judge`); the claude judge's verdict is its final stdout, so a model that wraps the JSON in prose (beyond a code fence, which is stripped) leaves `JUDGE-MISSING`.
+
 ## Any repo, any account, any stack
 
 - Epics can span repositories: sub-issues and blockers are followed by `repository_url`. Refs are `owner/name#N`; a bare `N` means the repo of the current directory.
