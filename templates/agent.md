@@ -2,6 +2,7 @@
 
 Issue: {{URL}}
 Repo: `{{REPO}}`, base `{{BASE}}`, {{ACCOUNT}}.
+Provider: {{PROVIDER}}.
 
 ## 0. Modo de trabalho — antes de ler código
 
@@ -15,7 +16,7 @@ Se estas skills existirem no teu host, invoque-as via Skill tool, nesta ordem, e
 - Antes de abrir o PR, re-audite o fluxo tocado procurando o erro que a mudança deixa passar — a seção 6 é o checklist; mutation-check e o "nada de `| tail`" estão nas Regras inegociáveis.
 
 Regras inegociáveis:
-- NUNCA atribuição de IA em commit ou PR (nada de `Co-Authored-By: Claude`, nada de "Generated with Claude Code").
+- NUNCA atribuição de IA em commit ou PR, de nenhum provider (nada de `Co-Authored-By: Claude`/Codex/Copilot/Gemini/Cursor/…, nada de "Generated with Claude Code" ou equivalente) — `verify` recusa (`AI-ATTRIBUTION`).
 - NUNCA: `git gc --prune`, `git reflog expire`, `git stash`, `git reset --hard`, `git clean -f`, `git push --force*`, `git branch -D`, `rm -rf`.
 - NÃO remova a worktree. NÃO faça merge, NÃO use `gh pr merge`. O dono revisa e merga.
 - NÃO toque em `{{ROOT}}` (checkout principal) nem em outras worktrees irmãs. Outros {{PARALLEL}} agentes trabalham em paralelo: compilações lentas — não mate processos, não compartilhe diretório de build. Todo arquivo temporário seu leva sufixo `-{{N}}` (o scratchpad é compartilhado).
@@ -68,9 +69,18 @@ cd {{WORKTREE}}
 {{GATE}}
 ```
 
-### 4.1 Contrato de progresso — o orquestrador não adivinha
+### 4.1 Progress contract — the orchestrator does not guess
 
-Cada marco abaixo mandará **uma linha** via `SendMessage` ao orquestrador (`to: "main"`), com o marco e o fato — nada de prosa, nada de relatório longo (o relatório longo é só o final, seção 7): recon concluído (o que você leu, o que vai fazer) · testes vermelhos capturados (quantos, por quê) · implementação aplicada (arquivos) · gate verde (exit codes) · pushed + PR aberto (número). Marco silencioso é lacuna: se você ficou mais de ~10 minutos sem cruzar um marco — lendo, esperando, decidindo — mande uma linha dizendo onde está. Isso substitui o orquestrador ter de rodar `wave agents` para descobrir que você existe; não o dispensa de nunca encerrar o turno aguardando (regra acima).
+Each milestone below is **one line** — the milestone and the fact, no prose, no long report (the long report is only the final one, section 7): recon done (what you read, what you will do) · red tests captured (how many, why) · implementation applied (files) · gate green (exit codes) · pushed + PR open (number). The line goes to two places, on any host:
+
+1. **Always** append it, timestamped, to the progress file — it lives in the handoffs dir, **outside** the worktree, and never inside it (it is not part of your diff):
+   ```bash
+   printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "<milestone>: <fact>" >> "{{PROGRESS}}"
+   ```
+   `wave agents` shows the last line of that file next to your seat.
+2. **When your host lets you message the orchestrator** (Claude Code: `SendMessage` to `"main"`), send the same line there too. A host without it loses nothing: the file is the contract.
+
+A silent milestone is a gap: if more than ~10 minutes pass without crossing one — reading, waiting, deciding — write one line saying where you are. This replaces the orchestrator having to run `wave agents` to learn you exist; it never excuses ending the turn while waiting (rule above).
 
 ## 5. Entrega
 
