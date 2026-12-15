@@ -4635,6 +4635,8 @@ def cmd_hooks(default: Repo | None, a) -> None:
 # or `stdout` (setwave writes the CLI's stdout to {out}) — the last two leave the judge no write tool at all. A judge
 # whose barrier is only the prompt reads an untrusted diff with write and shell tools: `auto` never picks one, and a
 # configured one runs only with --unsafe-judge (PROVIDER-JUDGE-UNSAFE otherwise).
+# An implementer reads the issue text (maybe a stranger's) with shell tools pre-approved: only codex runs it in an OS
+# sandbox (`implementer_sandbox`); every other CLI runs only with --unsafe-implementer (PROVIDER-IMPLEMENTER-UNSAFE).
 # No preset carries a `--dangerously-*` flag: claude gets acceptEdits plus an allow-list, codex the workspace-write
 # sandbox (network on, so it can push), opencode `--auto` and cursor-agent `--force` (their least permissive headless
 # mode that still runs the gate), and the judge never gets the implementer's auto-approval.
@@ -4654,6 +4656,7 @@ PROVIDERS = {
                         "-c", "sandbox_workspace_write.network_access=true", "-"],
         "judge": ["codex", "exec", "{model_args}", "-C", "{worktree}", "-s", "read-only", "-o", "{out}", "-"],
         "judge_barrier": "sandbox", "verdict": "last-message", "resume": ["codex", "exec", "resume", "--last"],
+        "implementer_sandbox": True,  # workspace-write: writes confined to the worktree, its git dir and the handoffs
         "transcripts": None,  # ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl is not keyed by the worktree: a gap
     },
     "opencode": {
@@ -4914,6 +4917,10 @@ def cmd_spawn(default: Repo | None, a):
                                          "gitdir": str(git_common_dir(repo)), "out": ""})
     if spawn_manifest(a, r, argv, wt, prompt, prompt_path):
         return
+    if not r["spec"].get("implementer_sandbox") and not a.unsafe_implementer:
+        provider_refuse("PROVIDER-IMPLEMENTER-UNSAFE", f"`{r['name']}` runs the agent with shell and edits pre-approved and "
+                                                       "no OS sandbox: text in the issue could steer it outside the worktree — "
+                                                       "pass --unsafe-implementer to accept that, or run codex (sandboxed)")
     stamp.update({"provider": r["name"], "model": r["model"], "spawned_at": now_iso()})
     (wt / STAMP).write_text(json.dumps(stamp, indent=2) + "\n")
     print(f"{key(repo, n)}: spawning {r['name']} (model {r['model'] or 'default'}) in {wt}", file=sys.stderr, flush=True)
@@ -5016,7 +5023,7 @@ GUARANTEES = [
     ("an open issue whose every Done-when item is ticked or struck is never dispatched", "candidates + premises_for", "done-unclosed: ... close it or add an item", True),
     ("verify flags AI attribution of any provider in body or commits (#165): a Co-authored-by naming Claude, Codex/OpenAI, Gemini, Copilot, Cursor, OpenCode, Aider, Amp, Crush, Goose, Continue or Devin, a `Generated with/by [X]` naming one, noreply@anthropic.com / noreply@openai.com; prose (`written with care`) and human co-authors never match", "verify_one -> ATTRIBUTION", "AI-ATTRIBUTION; tests/test_providers.py: one positive per provider, the negatives", True),
     ("a role runs on a named provider or on `auto`, never on a guess (#165): `providers` in `.wave.json`/registry maps implementer/judge to `name`, `name:model` or {name, model}; auto is the host (by its env), else the first installed preset; a bad config refuses early by code — PROVIDER-UNKNOWN, PROVIDER-NOT-FOUND, PROVIDER-NONE, PROVIDER-INVALID, PROVIDER-PLACEHOLDER (a custom command carries only {prompt}, {model}, {worktree}), PROVIDER-NO-MODEL; doctor ✗ names a configured provider that is not installed; dispatch stamps provider and model; `wave providers` shows all", "resolve_role, provider_table, cmd_dispatch, cmd_doctor, cmd_providers", "tests/test_providers.py: every code; auto by host then first installed; the stamp; the doctor ✗", True),
-    ("`wave spawn <issue>` runs the implementer CLI as an argv list (never a shell), the prompt one argv item filled in one pass, in the issue worktree, and exits with the CLI's exit code; no preset carries a `--dangerously-*` flag; --dry-run and --json run nothing", "cmd_spawn -> build_argv, run_provider", "tests/test_providers.py: the prompt's $(...) never runs; exit 7 propagates; codex reads stdin; dry run and manifest run nothing", True),
+    ("`wave spawn <issue>` runs the implementer CLI as an argv list (never a shell), the prompt one argv item filled in one pass, in the issue worktree, and exits with the CLI's exit code; no preset carries a `--dangerously-*` flag; an implementer with no OS sandbox (all but codex) runs only with --unsafe-implementer (PROVIDER-IMPLEMENTER-UNSAFE); --dry-run and --json run nothing", "cmd_spawn -> build_argv, run_provider", "tests/test_providers.py: the prompt's $(...) never runs; exit 7 propagates; codex reads stdin; dry run and manifest run nothing; claude refuses without --unsafe-implementer", True),
     ("`wave spawn --judge <PR>` renders judge.md (judge-round.md with --since) with every placeholder filled, runs the judge CLI with its read-only barrier (claude: Read, Grep, Glob only, the verdict taken from its stdout; codex: read-only sandbox, the verdict as its last message; a CLI with no read-only switch refuses with PROVIDER-JUDGE-UNSAFE unless --unsafe-judge, and `auto` never picks one for the judge), moves an existing verdict aside first so it can never stand in for this run, and exits 0 only when judge_check finds a valid non-blocking verdict", "spawn_judge -> judge_cut, render_judge_prompt, judge_check", "tests/test_providers.py: pass exits 0; a blocking verdict exits 1; no verdict written exits 1 (JUDGE-MISSING) with the old one in judge-<PR>.prev.json; a prompt-only judge refuses without --unsafe-judge", True),
     ("an agent's milestones go to `<handoffs>/<N>.progress.log`, outside the worktree, on any host; SendMessage is the optional second channel; `wave agents` shows the last line", "render_prompt {{PROGRESS}}, templates/agent.md 4.1, cmd_agents -> last_milestone", "tests/test_providers.py: the path is the handoffs dir and the prompt names it", True),
     ("verify flags protected paths touched", "verify_one", "PROTECTED:<paths>", True),
@@ -5429,7 +5436,7 @@ def main(argv=None):
     x = s.add_parser("spawn", help="run the implementer CLI headless in an issue's worktree on its dispatch prompt (exit code propagated); --judge <PR> runs the judge CLI and validates its verdict")
     x.add_argument("target", help="the issue (or with --judge, the PR)"); x.add_argument("--judge", action="store_true", help="target is a PR: render templates/judge.md (judge-round.md with --since), run the judge provider, exit 0 only on a valid non-blocking verdict")
     x.add_argument("--since", action="store_true", help="with --judge: a round over the delta since the previous verdict"); x.add_argument("--provider", help="override the configured provider for this run"); x.add_argument("--model", help="override the model for this run")
-    x.add_argument("--unsafe-judge", action="store_true", help="with --judge: accept a judge CLI with no read-only switch (opencode, cursor-agent, custom) — the prompt is its only barrier"); x.add_argument("--dry-run", action="store_true", help="print the argv and cwd, run nothing"); x.add_argument("--json", action="store_true", help="print the manifest {provider, model, argv, cwd, prompt}, run nothing"); x.add_argument("--timeout", type=int, metavar="SECONDS", help="stop the CLI after this long (exit 124); default none")
+    x.add_argument("--unsafe-implementer", action="store_true", help="accept an implementer CLI with no OS sandbox (claude, opencode, cursor-agent, custom): shell and edits pre-approved, the prompt is its only fence"); x.add_argument("--unsafe-judge", action="store_true", help="with --judge: accept a judge CLI with no read-only switch (opencode, cursor-agent, custom) — the prompt is its only barrier"); x.add_argument("--dry-run", action="store_true", help="print the argv and cwd, run nothing"); x.add_argument("--json", action="store_true", help="print the manifest {provider, model, argv, cwd, prompt}, run nothing"); x.add_argument("--timeout", type=int, metavar="SECONDS", help="stop the CLI after this long (exit 124); default none")
     x = s.add_parser("stats", help="what the log says: runs, durations, failures per command")
     x = s.add_parser("guarantees", help="every promise the plugin makes, where it is enforced, whether a test pins it"); x.add_argument("--json", action="store_true")
 

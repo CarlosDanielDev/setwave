@@ -300,6 +300,10 @@ class Spawn(unittest.TestCase):
 
     def test_the_cli_runs_in_the_worktree_and_its_exit_code_is_ours(self):
         p = run("spawn", str(N), FAKE_EXIT="7")
+        self.assertNotEqual(p.returncode, 7)
+        self.assertIn("PROVIDER-IMPLEMENTER-UNSAFE", p.stdout + p.stderr, "no OS sandbox, no explicit opt-in: refused")
+        self.assertEqual(calls(), [], "refused before anything ran")
+        p = run("spawn", str(N), "--unsafe-implementer", FAKE_EXIT="7")
         self.assertEqual(p.returncode, 7, p.stdout + p.stderr)
         (c,) = calls()
         prompt = (HANDOFFS / f"{N}.md").read_text()
