@@ -4631,7 +4631,10 @@ def cmd_hooks(default: Repo | None, a) -> None:
 # runs — `auto` reads it to know its host (CLAUDECODE seen live; OPENCODE, CURSOR_AGENT and CODEX_THREAD_ID read off
 # the installed binaries' strings, not seen in a live session). `judge_barrier`: what keeps the judge read-only —
 # `tools` (an allow-list of tools), `sandbox` (an OS sandbox), `prompt` (nothing but the prompt's rule).
-# `verdict`: `file` (the judge writes {out}) or `last-message` (the CLI itself writes the judge's final message to {out}).
+# `verdict`: `file` (the judge writes {out}), `last-message` (the CLI itself writes the judge's final message to {out})
+# or `stdout` (setwave writes the CLI's stdout to {out}) — the last two leave the judge no write tool at all. A judge
+# whose barrier is only the prompt reads an untrusted diff with write and shell tools: `auto` never picks one, and a
+# configured one runs only with --unsafe-judge (PROVIDER-JUDGE-UNSAFE otherwise).
 # No preset carries a `--dangerously-*` flag: claude gets acceptEdits plus an allow-list, codex the workspace-write
 # sandbox (network on, so it can push), opencode `--auto` and cursor-agent `--force` (their least permissive headless
 # mode that still runs the gate), and the judge never gets the implementer's auto-approval.
@@ -4640,9 +4643,8 @@ PROVIDERS = {
         "bin": "claude", "host_env": ["CLAUDECODE"], "model_args": ["--model", "{model}"],
         "implementer": ["claude", "-p", "{prompt}", "{model_args}", "--permission-mode", "acceptEdits",
                         "--allowedTools", "Bash,Edit,Write,Read,Grep,Glob"],
-        "judge": ["claude", "-p", "{prompt}", "{model_args}", "--tools", "Read,Grep,Glob,Write",
-                  "--allowedTools", "Read,Grep,Glob,Write", "--permission-mode", "acceptEdits", "--add-dir", "{handoffs}"],
-        "judge_barrier": "tools", "verdict": "file", "resume": ["claude", "-p", "--resume", "<session-id>"],
+        "judge": ["claude", "-p", "{prompt}", "{model_args}", "--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob"],
+        "judge_barrier": "tools", "verdict": "stdout", "resume": ["claude", "-p", "--resume", "<session-id>"],
         "transcripts": "~/.claude/projects",
     },
     "codex": {
@@ -4672,11 +4674,11 @@ PROVIDERS = {
 ROLES = ("implementer", "judge")
 CUSTOM_TOKENS = {"prompt", "model", "worktree"}  # the only placeholders a custom provider's command may carry
 ARG_TOKEN = re.compile(r"\{([^{}]*)\}")
-BARRIERS = {"tools": "tool allow-list (Read, Grep, Glob, Write)", "sandbox": "read-only OS sandbox",
+BARRIERS = {"tools": "tool allow-list (Read, Grep, Glob — no write tool; the verdict is its stdout)", "sandbox": "read-only OS sandbox",
             "prompt": "the prompt's rule only — the CLI offers no read-only switch here"}
-LAST_MESSAGE_NOTE = ("\n\n## How this CLI returns the verdict\n\nThe sandbox is read-only: you cannot write `{out}` yourself. "
-                     "Your final message IS the verdict — the JSON object alone, no prose around it; the CLI writes that "
-                     "message to `{out}`.\n")
+LAST_MESSAGE_NOTE = ("\n\n## How this CLI returns the verdict\n\nYou have no write access here: do not try to write `{out}` "
+                     "yourself. Your final message IS the verdict — the JSON object alone, no prose around it; it is "
+                     "written to `{out}` for you.\n")
 
 
 def provider_refuse(code: str, why: str):
@@ -4740,13 +4742,14 @@ def resolve_role(cfg: dict, role: str, env: dict | None = None, name: str | None
         model = model or cmodel
         origin = "config" if role in conf and name != "auto" else "auto"
     if name == "auto":
-        host = next((p for p, s in PROVIDERS.items() if any(env.get(v) for v in s["host_env"]) and installed(s, env)), None)
-        first = host or next((p for p, s in PROVIDERS.items() if installed(s, env)), None)
+        fit = {p: s for p, s in PROVIDERS.items() if role != "judge" or s["judge_barrier"] != "prompt"}
+        host = next((p for p, s in fit.items() if any(env.get(v) for v in s["host_env"]) and installed(s, env)), None)
+        first = host or next((p for p, s in fit.items() if installed(s, env)), None)
         if not first:
             if not strict_auto:
                 return None
-            provider_refuse("PROVIDER-NONE", f"`{role}` is auto and none of {', '.join(PROVIDERS)} is on PATH — install "
-                                             "one or declare a custom provider in `.wave.json` `providers`")
+            provider_refuse("PROVIDER-NONE", f"`{role}` is auto and none of {', '.join(fit)} is on PATH — install "
+                                             "one or name a provider in `.wave.json` `providers`")
         name, origin = first, f"auto ({'host' if host else 'first installed'})"
     if name not in table:
         provider_refuse("PROVIDER-UNKNOWN", f"`{name}` for `{role}` is neither a preset ({', '.join(PROVIDERS)}) nor a "
@@ -4856,18 +4859,20 @@ def unfence(text: str) -> str:
     return s + "\n"
 
 
-def run_provider(argv: list[str], cwd: Path, stdin_text: str | None, timeout: int | None) -> int:
-    """Run the CLI, its output streamed straight through; argv is a list, never a shell string."""
+def run_provider(argv: list[str], cwd: Path, stdin_text: str | None, timeout: int | None,
+                 capture: bool = False) -> tuple[int, str]:
+    """Run the CLI, its output streamed straight through (stdout captured instead when `capture`); argv is a list,
+    never a shell string."""
     try:
-        p = subprocess.run(argv, cwd=cwd, text=True, timeout=timeout or None,
+        p = subprocess.run(argv, cwd=cwd, text=True, timeout=timeout or None, stdout=subprocess.PIPE if capture else None,
                            input=stdin_text, stdin=None if stdin_text is not None else subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         print(f"spawn: {argv[0]} ran past --timeout {timeout}s and was stopped", file=sys.stderr)
-        return 124
+        return 124, ""
     except OSError as e:
         print(f"spawn: could not start {argv[0]}: {e}", file=sys.stderr)
-        return 127
-    return p.returncode
+        return 127, ""
+    return p.returncode, p.stdout or ""
 
 
 def spawn_manifest(a, r: dict, argv: list[str], cwd: Path, prompt: str, prompt_path: Path) -> bool:
@@ -4912,7 +4917,7 @@ def cmd_spawn(default: Repo | None, a):
     stamp.update({"provider": r["name"], "model": r["model"], "spawned_at": now_iso()})
     (wt / STAMP).write_text(json.dumps(stamp, indent=2) + "\n")
     print(f"{key(repo, n)}: spawning {r['name']} (model {r['model'] or 'default'}) in {wt}", file=sys.stderr, flush=True)
-    sys.exit(run_provider(argv, wt, prompt if r["spec"].get("stdin") else None, a.timeout))
+    sys.exit(run_provider(argv, wt, prompt if r["spec"].get("stdin") else None, a.timeout)[0])
 
 
 def spawn_judge(default: Repo | None, a):
@@ -4930,7 +4935,7 @@ def spawn_judge(default: Repo | None, a):
     prompt = (render_round_prompt(repo, n, cut["issue"], cut["prev"], cut["sha"], cut["patch"], issue_file) if a.since
               else render_judge_prompt(repo, n, cut["issue"], cut["sha"], cut["patch"], cut["reality"], issue_file))
     out = repo.handoffs / f"judge-{n}.json"
-    if r["spec"]["verdict"] == "last-message":
+    if r["spec"]["verdict"] != "file":
         prompt += LAST_MESSAGE_NOTE.format(out=out)
     prompt_path = repo.handoffs / f"judge-{n}.prompt.md"
     prompt_path.write_text(prompt)
@@ -4938,13 +4943,20 @@ def spawn_judge(default: Repo | None, a):
                                    "gitdir": str(git_common_dir(repo)), "out": str(out)})
     if spawn_manifest(a, r, argv, repo.root, prompt, prompt_path):
         return
+    if r["spec"]["judge_barrier"] == "prompt" and not a.unsafe_judge:
+        provider_refuse("PROVIDER-JUDGE-UNSAFE", f"`{r['name']}` has no read-only switch: as the judge it would read an "
+                                                 "untrusted diff with write and shell tools, held back by the prompt alone — "
+                                                 "pass --unsafe-judge to accept that, or name claude or codex for `judge`")
     if out.exists():  # moved aside, never deleted: a verdict this run did not write can never stand in for one it did
         out.replace(repo.handoffs / f"judge-{n}.prev.json")
     print(f"{key(repo, n)}: judging on {r['name']} (model {r['model'] or 'default'}); read-only barrier: "
           f"{BARRIERS[r['spec']['judge_barrier']]}", file=sys.stderr, flush=True)
-    rc = run_provider(argv, repo.root, prompt if r["spec"].get("stdin") else None, a.timeout)
+    rc, said = run_provider(argv, repo.root, prompt if r["spec"].get("stdin") else None, a.timeout,
+                            capture=r["spec"]["verdict"] == "stdout")
     if rc != 0:
         print(f"  the judge CLI exited {rc}", file=sys.stderr)
+    if r["spec"]["verdict"] == "stdout" and said.strip():
+        out.write_text(unfence(said))
     if r["spec"]["verdict"] == "last-message" and out.exists():
         out.write_text(unfence(out.read_text()))
     jc = judge_check(repo, n, cut["sha"], round_=a.since, body=cut["pr"].get("body") or "")
@@ -5005,7 +5017,7 @@ GUARANTEES = [
     ("verify flags AI attribution of any provider in body or commits (#165): a Co-authored-by naming Claude, Codex/OpenAI, Gemini, Copilot, Cursor, OpenCode, Aider, Amp, Crush, Goose, Continue or Devin, a `Generated with/by [X]` naming one, noreply@anthropic.com / noreply@openai.com; prose (`written with care`) and human co-authors never match", "verify_one -> ATTRIBUTION", "AI-ATTRIBUTION; tests/test_providers.py: one positive per provider, the negatives", True),
     ("a role runs on a named provider or on `auto`, never on a guess (#165): `providers` in `.wave.json`/registry maps implementer/judge to `name`, `name:model` or {name, model}; auto is the host (by its env), else the first installed preset; a bad config refuses early by code — PROVIDER-UNKNOWN, PROVIDER-NOT-FOUND, PROVIDER-NONE, PROVIDER-INVALID, PROVIDER-PLACEHOLDER (a custom command carries only {prompt}, {model}, {worktree}), PROVIDER-NO-MODEL; doctor ✗ names a configured provider that is not installed; dispatch stamps provider and model; `wave providers` shows all", "resolve_role, provider_table, cmd_dispatch, cmd_doctor, cmd_providers", "tests/test_providers.py: every code; auto by host then first installed; the stamp; the doctor ✗", True),
     ("`wave spawn <issue>` runs the implementer CLI as an argv list (never a shell), the prompt one argv item filled in one pass, in the issue worktree, and exits with the CLI's exit code; no preset carries a `--dangerously-*` flag; --dry-run and --json run nothing", "cmd_spawn -> build_argv, run_provider", "tests/test_providers.py: the prompt's $(...) never runs; exit 7 propagates; codex reads stdin; dry run and manifest run nothing", True),
-    ("`wave spawn --judge <PR>` renders judge.md (judge-round.md with --since) with every placeholder filled, runs the judge CLI with its read-only barrier (claude: tool allow-list; codex: read-only sandbox, verdict as last message; others: the prompt only), moves an existing verdict aside first so it can never stand in for this run, and exits 0 only when judge_check finds a valid non-blocking verdict", "spawn_judge -> judge_cut, render_judge_prompt, judge_check", "tests/test_providers.py: pass exits 0; a blocking verdict exits 1; no verdict written exits 1 (JUDGE-MISSING) with the old one in judge-<PR>.prev.json", True),
+    ("`wave spawn --judge <PR>` renders judge.md (judge-round.md with --since) with every placeholder filled, runs the judge CLI with its read-only barrier (claude: Read, Grep, Glob only, the verdict taken from its stdout; codex: read-only sandbox, the verdict as its last message; a CLI with no read-only switch refuses with PROVIDER-JUDGE-UNSAFE unless --unsafe-judge, and `auto` never picks one for the judge), moves an existing verdict aside first so it can never stand in for this run, and exits 0 only when judge_check finds a valid non-blocking verdict", "spawn_judge -> judge_cut, render_judge_prompt, judge_check", "tests/test_providers.py: pass exits 0; a blocking verdict exits 1; no verdict written exits 1 (JUDGE-MISSING) with the old one in judge-<PR>.prev.json; a prompt-only judge refuses without --unsafe-judge", True),
     ("an agent's milestones go to `<handoffs>/<N>.progress.log`, outside the worktree, on any host; SendMessage is the optional second channel; `wave agents` shows the last line", "render_prompt {{PROGRESS}}, templates/agent.md 4.1, cmd_agents -> last_milestone", "tests/test_providers.py: the path is the handoffs dir and the prompt names it", True),
     ("verify flags protected paths touched", "verify_one", "PROTECTED:<paths>", True),
     ("verify flags a PR closing a parent or a still-blocked issue", "verify_one", "CONTRADICTION[...]", True),
@@ -5417,7 +5429,7 @@ def main(argv=None):
     x = s.add_parser("spawn", help="run the implementer CLI headless in an issue's worktree on its dispatch prompt (exit code propagated); --judge <PR> runs the judge CLI and validates its verdict")
     x.add_argument("target", help="the issue (or with --judge, the PR)"); x.add_argument("--judge", action="store_true", help="target is a PR: render templates/judge.md (judge-round.md with --since), run the judge provider, exit 0 only on a valid non-blocking verdict")
     x.add_argument("--since", action="store_true", help="with --judge: a round over the delta since the previous verdict"); x.add_argument("--provider", help="override the configured provider for this run"); x.add_argument("--model", help="override the model for this run")
-    x.add_argument("--dry-run", action="store_true", help="print the argv and cwd, run nothing"); x.add_argument("--json", action="store_true", help="print the manifest {provider, model, argv, cwd, prompt}, run nothing"); x.add_argument("--timeout", type=int, metavar="SECONDS", help="stop the CLI after this long (exit 124); default none")
+    x.add_argument("--unsafe-judge", action="store_true", help="with --judge: accept a judge CLI with no read-only switch (opencode, cursor-agent, custom) — the prompt is its only barrier"); x.add_argument("--dry-run", action="store_true", help="print the argv and cwd, run nothing"); x.add_argument("--json", action="store_true", help="print the manifest {provider, model, argv, cwd, prompt}, run nothing"); x.add_argument("--timeout", type=int, metavar="SECONDS", help="stop the CLI after this long (exit 124); default none")
     x = s.add_parser("stats", help="what the log says: runs, durations, failures per command")
     x = s.add_parser("guarantees", help="every promise the plugin makes, where it is enforced, whether a test pins it"); x.add_argument("--json", action="store_true")
 

@@ -33,7 +33,7 @@ with open({log!r}, "a") as f:
     f.write(json.dumps({{"bin": Path(sys.argv[0]).name, "argv": argv, "cwd": os.getcwd(), "stdin": stdin}}) + "\n")
 mode = os.environ.get("FAKE_JUDGE")
 if mode:
-    prompt = stdin or argv[argv.index("-p") + 1]
+    prompt = stdin or (argv[argv.index("-p") + 1] if "-p" in argv else argv[-1])
     out = re.search(r"Write `([^`]+judge-\d+\.json)`", prompt).group(1)
     sha = re.search(r'"head_sha": "([0-9a-f]{{40}})"', prompt).group(1)
     psha = re.search(r'"patch_sha": "([0-9a-f]{{64}})"', prompt).group(1)
@@ -41,8 +41,11 @@ if mode:
     if mode != "none":
         findings = [] if mode == "pass" else [{{"file": "g.txt", "line": 1, "severity": "blocking", "note": "fake fault",
                                                 "evidence": "verified", "quote": "g"}}]
-        Path(out).write_text(json.dumps({{"verdict": mode, "head_sha": sha, "patch_sha": psha, "reality": reality,
-                                          "findings": findings}}))
+        verdict = json.dumps({{"verdict": mode, "head_sha": sha, "patch_sha": psha, "reality": reality, "findings": findings}})
+        if "--tools" in argv:  # the claude judge has no write tool: its verdict is its stdout, fenced the way models do
+            print("```json\n" + verdict + "\n```")
+        else:
+            Path(out).write_text(verdict)
 sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
 '''
 
@@ -162,7 +165,8 @@ class Resolve(unittest.TestCase):
                 self.assertNotIn("bypassPermissions", joined)
                 for flag in ("--auto", "--force", "workspace-write", "Bash"):
                     self.assertNotIn(flag, " ".join(spec["judge"]), f"{name}: the judge never gets {flag}")
-        self.assertIn("Read,Grep,Glob,Write", wave.PROVIDERS["claude"]["judge"])
+        self.assertIn("Read,Grep,Glob", wave.PROVIDERS["claude"]["judge"])
+        self.assertNotIn("Write", " ".join(wave.PROVIDERS["claude"]["judge"]), "the verdict is stdout, no write tool")
         self.assertEqual(wave.PROVIDERS["codex"]["judge"][wave.PROVIDERS["codex"]["judge"].index("-s") + 1], "read-only")
 
 
@@ -330,13 +334,15 @@ class SpawnJudge(unittest.TestCase):
     def tearDown(self):
         for f in ("judge-20.json", "judge-20.prev.json"):
             (HANDOFFS / f).unlink(missing_ok=True)
+        declare(None)
 
-    def test_a_valid_pass_exits_zero_and_the_claude_judge_is_tool_restricted(self):
+    def test_a_valid_pass_exits_zero_and_the_claude_judge_has_no_write_tool(self):
         p = run("spawn", "--judge", "20", FAKE_JUDGE="pass")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         (c,) = calls()
-        self.assertIn("--tools", c["argv"])
-        self.assertEqual(c["argv"][c["argv"].index("--tools") + 1], "Read,Grep,Glob,Write")
+        self.assertEqual(c["argv"][c["argv"].index("--tools") + 1], "Read,Grep,Glob")
+        self.assertNotIn("acceptEdits", c["argv"])
+        self.assertEqual(json.loads(self.VERDICT.read_text())["verdict"], "pass", "its stdout, unfenced, is the verdict")
         self.assertEqual(Path(c["cwd"]).resolve(), CLONE.resolve())
         prompt = c["argv"][1]
         self.assertNotIn("{{", prompt)
@@ -354,6 +360,25 @@ class SpawnJudge(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("JUDGE-MISSING", p.stdout)
         self.assertTrue((HANDOFFS / "judge-20.prev.json").exists(), "moved aside, never deleted")
+
+    def test_a_judge_held_by_the_prompt_alone_needs_the_owners_explicit_flag(self):
+        declare({"mine": {"command": ["codex", "{prompt}"]}, "judge": "mine"})
+        p = run("spawn", "--judge", "20", FAKE_JUDGE="pass")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("PROVIDER-JUDGE-UNSAFE", p.stdout + p.stderr)
+        self.assertEqual(calls(), [], "refused before anything ran")
+        p = run("spawn", "--judge", "20", "--unsafe-judge", FAKE_JUDGE="pass")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_auto_never_picks_a_prompt_only_judge(self):
+        only = TMP / "prov-only-opencode"
+        only.mkdir(exist_ok=True)
+        (only / "opencode").write_text("#!/bin/sh\n")
+        (only / "opencode").chmod(0o755)
+        env = {"PATH": str(only), "OPENCODE": "1"}
+        self.assertEqual(wave.resolve_role({}, "implementer", env=env)["name"], "opencode")
+        with self.assertRaisesRegex(SystemExit, "PROVIDER-NONE"):
+            wave.resolve_role({}, "judge", env=env)
 
     def test_dry_run_writes_the_prompt_and_runs_nothing(self):
         p = run("spawn", "--judge", "20", "--dry-run", "--provider", "codex")
