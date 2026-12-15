@@ -100,7 +100,20 @@
   <div class="wrap narrow">
 
     <article class="entry latest">
-      <div class="meta"><span class="ver">0.11.0</span><time datetime="2026-11-04">2026-11-04</time><span class="tag">Latest</span></div>
+      <div class="meta"><span class="ver">0.12.0</span><time datetime="2026-12-15">2026-12-15</time><span class="tag">Latest</span></div>
+      <h2>Any agent CLI, and faster data reads</h2>
+      <ul>
+        <li><b>Any provider</b> — presets for Claude Code, Codex, OpenCode and Cursor Agent, plus custom providers (<code>{prompt}</code>, <code>{model}</code>, <code>{worktree}</code>). <code>providers.implementer</code> and <code>providers.judge</code> in <code>.wave.json</code> pick the CLI per role; <code>wave providers</code> lists them, <code>wave spawn &lt;issue&gt;</code> and <code>wave spawn --judge &lt;PR&gt;</code> run a seat in any of them.</li>
+        <li><b>Host-neutral prompts</b> — templates and SKILL no longer assume Claude Code; AI attribution detection covers every preset; <code>--transcripts</code> accepts several directories.</li>
+        <li><b>Faster reads</b> — <code>wave epics</code>, <code>verify</code>, <code>next</code> and <code>agents</code> read in parallel, with the duplicated <code>gh</code> probes removed. Measured: epics 53.96 → 12.10 s, verify 1 PR 11.67 → 6.59 s, verify 2 PRs 18.68 → 6.42 s.</li>
+        <li><b>Also in this release</b> — judge verdict anchored to the certified patch and a mechanical fake-done scan before it spawns; a blocking finding needs cited evidence; <code>wave agents --bars</code> and the owner's own progress bars from local state; comments only on opt-in; <code>wave lint</code> checks issue bodies; no detached, multiplexed or re-parsed backgrounding in seats.</li>
+        <li>680 tests, 133 guarantees (123 pinned).</li>
+      </ul>
+      <a class="rel" href="https://github.com/CarlosDanielDev/setwave/releases/tag/v0.12.0">Release notes ↗</a>
+    </article>
+
+    <article class="entry">
+      <div class="meta"><span class="ver">0.11.0</span><time datetime="2026-11-04">2026-11-04</time></div>
       <h2>The Miller attention gate</h2>
       <ul>
         <li><b>Attention audit</b> — <code>wave lint</code> now hard-fails an issue past the ceiling: more than 7 Done-when items or cited files, more than 2 named ADR forks (Miller 1956, Cowan 2001; meta 5/5/1). 6–7 warns amber. The lint ceilings interpolate from the <code>LIMITES</code> constants, so the message can never drift from the gate.</li>

@@ -73,10 +73,10 @@
     },
     {
       "@type": "Question",
-      "name": "What is coming in the next release?",
+      "name": "What is new in the latest release?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "The Miller attention gate. wave lint will hard-fail an issue past the attention ceiling — more than 7 Done-when items or cited files, more than 2 named ADR forks (Miller 1956, Cowan 2001); 6-7 warns amber, and the Size: line carries the Miller: class. It is merged to main and released in v0.11.0."
+        "text": "Any agent CLI, and faster data reads. Providers per role in .wave.json (Claude Code, Codex, OpenCode, Cursor Agent or custom), wave providers, wave spawn and wave spawn --judge. Data reads in epics, verify, next and agents run in parallel. Released in v0.12.0."
       }
     }
   ]
@@ -297,13 +297,13 @@
   <div class="wrap">
     <div class="badge-row">
       <a class="badge" href="https://github.com/CarlosDanielDev/setwave/actions/workflows/ci.yml"><b>CI</b> passing</a>
-      <a class="badge" href="https://github.com/CarlosDanielDev/setwave/releases"><b>v0.11.0</b> latest</a>
-      <span class="badge"><b>547</b> tests</span>
-      <span class="badge"><b>116</b> guarantees</span>
+      <a class="badge" href="https://github.com/CarlosDanielDev/setwave/releases"><b>v0.12.0</b> latest</a>
+      <span class="badge"><b>680</b> tests</span>
+      <span class="badge"><b>133</b> guarantees</span>
       <span class="badge"><b>MIT</b> license</span>
     </div>
     <h1>One prompt.<br>A whole epic <em>merged</em>.</h1>
-    <p class="sub">setwave drives a GitHub epic to merged pull requests, wave by wave: one git worktree per issue, one Claude Code agent per worktree, a judge that fails false claims — and a merge only when you say so.</p>
+    <p class="sub">setwave drives a GitHub epic to merged pull requests, wave by wave: one git worktree per issue, any agent CLI per worktree (Claude Code, Codex, OpenCode, Cursor Agent or custom), a judge that fails false claims — and a merge only when you say so.</p>
     <a class="btn primary" href="#install">Install the plugin</a>
     <a class="btn ghost" href="#problem">Why it exists</a>
 
@@ -421,9 +421,9 @@
     <h2>Built on itself, measured the whole way.</h2>
     <p class="sub">Every number below is real: the test suite, the guarantees ledger, the run log.</p>
     <div class="proof">
-      <div class="stat"><b>547</b><span>tests, stdlib only, fully offline</span></div>
-      <div class="stat"><b>106</b><span>of 116 guarantees pinned by a test</span></div>
-      <div class="stat"><b>5</b><span>releases shipped by the plugin itself</span></div>
+      <div class="stat"><b>680</b><span>tests, stdlib only, fully offline</span></div>
+      <div class="stat"><b>123</b><span>of 133 guarantees pinned by a test</span></div>
+      <div class="stat"><b>6</b><span>releases shipped by the plugin itself</span></div>
       <div class="stat"><b>28+</b><span>PRs merged through the loop</span></div>
       <div class="stat"><b>864</b><span>logged runs, answerable from the log</span></div>
       <div class="stat"><b>2.1:1</b><span>test-to-code ratio</span></div>
@@ -499,8 +499,8 @@
       <p>setwave sizes every issue before dispatch: a crude, documented estimate — Done-when items × 8000 plus cited files × 4000 tokens — against a band in <code>.wave.json</code> (<code>smart_zone</code>, default 100000). The <code>Size:</code> line always states it as an estimate, never a claim to read a live context window. If an implementer would drift out of the band where models perform best, <code>dispatch</code> warns loudly. Warn, never refuse.</p>
     </details>
     <details>
-      <summary>What is coming in the next release?</summary>
-      <p>The Miller attention gate. <code>wave lint</code> will hard-fail an issue past the attention ceiling — more than 7 Done-when items or cited files, more than 2 named ADR forks (Miller 1956, Cowan 2001); 6–7 warns amber, and the <code>Size:</code> line carries the <code>Miller:</code> class. It is merged to main and released in v0.11.0.</p>
+      <summary>What is new in the latest release?</summary>
+      <p>Any agent CLI, and faster data reads: <code>providers.implementer</code> and <code>providers.judge</code> in <code>.wave.json</code> pick Claude Code, Codex, OpenCode, Cursor Agent or a custom provider; <code>wave providers</code> lists them and <code>wave spawn</code> runs a seat in any of them. <code>wave epics</code>, <code>verify</code>, <code>next</code> and <code>agents</code> read in parallel — epics went from 54 s to 12 s and verify from 11.7 s to 6.6 s. Released in v0.12.0.</p>
     </details>
   </div>
 </section>
