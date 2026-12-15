@@ -49,7 +49,13 @@ TEMPLATES = (HERE.parent / "templates") if (HERE.parent / "templates").exists() 
 CONFIG_DIR = Path(os.environ.get("SETWAVE_CONFIG", Path.home() / ".config" / "setwave"))
 REGISTRY = CONFIG_DIR / "repos.json"
 
-ATTRIBUTION = re.compile(r"co-authored-by:\s*claude|generated with \[?claude code|noreply@anthropic\.com", re.I)
+# AI attribution of any agent provider (#165): a Co-authored-by trailer whose NAME (the part before `<`) names an
+# AI tool, a "Generated with/by [X]" line naming one, or the vendors' noreply addresses. Names only, never a bare
+# word in prose: "written with care" or a human co-author never match (tests/test_providers.py pins both sides).
+AI_NAMES = (r"claude|anthropic|codex|openai|chatgpt|gpt|gemini|copilot|cursor|opencode|aider|amp|crush|goose|"
+            r"continue|devin")
+ATTRIBUTION = re.compile(rf"co-authored-by:[^<\n]*?\b(?:{AI_NAMES})\b|generated (?:with|by) \[?(?:{AI_NAMES})\b"
+                         r"|noreply@(?:anthropic|openai)\.com", re.I)
 CLOSES = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?::\s*|\s+)(?:([\w.-]+/[\w.-]+))?#(\d+)\b", re.I)
 # the version line of the serial manifests: it only moves in a Release PR (#58)
 VERSION_LINE = re.compile(r'"version"\s*:')
@@ -600,7 +606,9 @@ class Repo:
 # ---------------------------------------------------------------- profile
 
 GATE_TARGETS = ("test", "check", "lint", "ci")  # Makefile targets offered as gate candidates, in this order
-RULE_FILES = ("CLAUDE.md", "AGENTS.md", "CONTRIBUTING.md")
+# GEMINI.md: Gemini CLI's default context file (https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/gemini-md.md);
+# .cursor/rules: the rules dir cursor-agent globs (`*/**/.cursor/rules/**/*.mdc`, read off the installed binary)
+RULE_FILES = ("CLAUDE.md", "AGENTS.md", "GEMINI.md", "CONTRIBUTING.md", ".cursor/rules")
 KNOWN_INTERPRETERS = {"python3", "python", "bash", "sh", "zsh", "node", "ruby", "perl"}
 SKILLS_OF_A_PHASE = {"define", "kickoff", "issue-handoff"}  # named by their own phase, not by the skills line
 # gate-shaped commands, the same family `ci_gate` reads from workflow `run:` lines (plus `ruff`): what the
@@ -817,7 +825,7 @@ def profile_prompt(p: dict) -> str:
     skills = profile_skills(p)
     if not (skills or p["hooks"] or ph["rules"]["provider"] or p["agents"] or p["commands"] or p["issue_templates"]):
         return ("Nenhuma orquestração própria detectada neste repositório (nada em `.claude/`, nenhum "
-                "CLAUDE.md/AGENTS.md/CONTRIBUTING.md): use a stack padrão acima como está.")
+                "CLAUDE.md/AGENTS.md/GEMINI.md/CONTRIBUTING.md, nenhum `.cursor/rules`): use a stack padrão acima como está.")
     lines = ["Este repositório tem orquestração própria:",
              ("- skills dele, nesta ordem (são as que o §0 lista no lugar da stack padrão): " + ", ".join(f"`{s}`" for s in skills))
              if skills else "- nenhuma skill própria: a stack padrão acima vale."]
@@ -1441,11 +1449,22 @@ def munged_seat(path: str) -> str:
     return path.replace("/", "-").replace(".", "-")
 
 
-def last_activity(env: dict, base: str, wt: Path, dispatched: float | None, transcripts: str | None = None) -> float:
+def transcript_dirs(transcripts) -> list[Path]:
+    """`--transcripts` as directories: one value, a repeated flag (a list) or comma-separated values (#165).
+    Every dir is read in the Claude Code projects layout (`<dir>/<munged worktree path>/*.jsonl`) — the only
+    layout verified; codex (`~/.codex/sessions/YYYY/MM/DD/`, not keyed by cwd) and opencode (sqlite) are gaps.
+    ponytail: every comma splits, so a dir whose name holds one cannot be named."""
+    if transcripts is None:
+        return []
+    items = [transcripts] if isinstance(transcripts, (str, Path)) else list(transcripts)
+    return [Path(d.strip()).expanduser() for x in items for d in str(x).split(",") if d.strip()]
+
+
+def last_activity(env: dict, base: str, wt: Path, dispatched: float | None, transcripts=None) -> float:
     """Epoch of the newest trace of work in a worktree: the dispatch, a commit on its branch, a file changed or
     created (ignored files aside, so build output does not count). The directory's own mtime when there is none.
-    `transcripts` names a Claude Code projects dir: the worktree's newest session transcript counts too — a
-    thinking agent writes there while touching nothing in the worktree (#140).
+    `transcripts` names Claude Code projects dirs (`transcript_dirs`): the worktree's newest session transcript
+    in any of them counts too — a thinking agent writes there while touching nothing in the worktree (#140).
     (`env`/`base` instead of a Repo so `seat_line` can ask without building one — a Repo would gh for the base.)"""
     times = [dispatched] if dispatched else []
     rc, out, _ = run(["git", "ls-files", "-z", "-m", "-o", "--exclude-standard"], cwd=wt, env=env)
@@ -1457,9 +1476,9 @@ def last_activity(env: dict, base: str, wt: Path, dispatched: float | None, tran
     rc, out, _ = run(["git", "log", "-1", "--format=%ct", f"origin/{base}..HEAD"], cwd=wt, env=env)
     if rc == 0 and out.strip():
         times.append(float(out.strip()))
-    if transcripts is not None:
+    for tdir in transcript_dirs(transcripts):
         try:
-            times.append(max(p.stat().st_mtime for p in (Path(transcripts) / munged_seat(str(wt))).glob("*.jsonl")))
+            times.append(max(p.stat().st_mtime for p in (tdir / munged_seat(str(wt))).glob("*.jsonl")))
         except (OSError, ValueError):
             pass  # no transcript dir or no session yet: the files' verdict stands
     return max(times) if times else wt.stat().st_mtime
@@ -1544,7 +1563,7 @@ def derive_state(f: dict) -> str:
 
 
 def worktree_state(repo: Repo, wt: Path, branch: str, n: int, now: float | None = None,
-                   transcripts: str | None = None) -> dict:
+                   transcripts=None) -> dict:
     """The facts of one issue worktree plus the `state` derived from them (`derive_state`): dirty, unpushed, pr_state
     (MERGED | CLOSED | OPEN | None for no PR | "unknown" when gh failed) and pr, commits ahead of origin/<base>,
     the dispatch stamp, and progress (working | stalled | dead) by minutes since the newest change — plus `busy`:
@@ -1631,7 +1650,7 @@ def every_seconds(s: str) -> float:
     return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
 
 
-def stalled_agents(default: Repo, rows: list[dict] | None = None, transcripts: str | None = None) -> list[dict]:
+def stalled_agents(default: Repo, rows: list[dict] | None = None, transcripts=None) -> list[dict]:
     """Worktree records whose agent is stalled or likely dead — what --check reports and --watch waits for."""
     if rows is None:
         rows = [worktree_state(default, wt, br, n, transcripts=transcripts) for wt, br, n in issue_worktrees(default)]
@@ -2009,6 +2028,8 @@ def render_prompt(repo: Repo, iss: dict, branch: str, sha: str, parallel: int, s
         "PREPARED": prepared_note(iss.get("body") or ""),
         "PARALLEL": str(max(parallel - 1, 0)),
         "BUDGET": budget_note(budget, repo.worktree(n)),
+        "PROVIDER": provider_note(repo),
+        "PROGRESS": str(progress_file(repo, n)),
     }
     return fill_template(tpl, fields)
 
@@ -2211,6 +2232,7 @@ def cmd_dispatch(default: Repo | None, a):
             if bad:
                 raise SystemExit(f"dispatch refused: {key(repo, n)} is not ready — {'; '.join(bad)}. `wave why {key(repo, n)}`")
     seats: dict[str, dict[str, str]] = {}
+    impl: dict[str, dict | None] = {}
     for repo in {r for r, _ in targets}:
         left = unresolved_seats(repo.gate(), {k: "" for k in repo.resources})
         if left:
@@ -2218,6 +2240,7 @@ def cmd_dispatch(default: Repo | None, a):
                              f"{', '.join('{' + x + '}' for x in left)} and no seat resolves it — declare `resources` "
                              "in `.wave.json` (one value per parallel agent) or fix the gate")
         budget_of(a, repo)  # the flag and the config value validated before any worktree exists
+        impl[repo.slug] = resolve_role(repo.cfg, "implementer", strict_auto=False)  # a named provider refuses here (#165)
         zone_of(repo)  # `smart_zone` validated the same way, the same moment (#121)
         repo.fetch()
         sync_provider(repo, a.dry_run)
@@ -2283,6 +2306,8 @@ def cmd_dispatch(default: Repo | None, a):
                 stamp["resources"] = seats[key(repo, n)]
             if budget:
                 stamp["budget"] = budget
+            if impl.get(repo.slug):  # what `wave spawn` runs; none when auto found no CLI (the host spawns natively)
+                stamp["provider"], stamp["model"] = impl[repo.slug]["name"], impl[repo.slug]["model"]
             if addendum_file:
                 stamp["addendum"] = str(addendum_file)
             (wt / STAMP).write_text(json.dumps(stamp, indent=2) + "\n")
@@ -2773,16 +2798,83 @@ def judge_check(repo: Repo, n: int, head_sha: str, round_: bool = False, body: s
 JUDGE_TOOLS = "Read, Grep, Glob, Write"  # the one place the judge's tool surface is named in code (agents/judge.md carries it to the host)
 
 
-def render_round_prompt(repo: Repo, n: int, issue: int | None, prev: dict, sha: str, delta: Path) -> str:
+def issue_field(issue: int | None, issue_file: Path | None = None) -> str:
+    """The `{{ISSUE}}` of a judge prompt: `#N`, plus where its body sits on disk when the judge cannot ask gh."""
+    if not issue:
+        return "(the PR body names no issue)"
+    return f"#{issue}" + (f" (its body is on disk: `{issue_file}`)" if issue_file else "")
+
+
+def render_judge_prompt(repo: Repo, n: int, issue: int | None, sha: str, patch: Path, reality: dict,
+                        issue_file: Path | None = None) -> str:
+    """templates/judge.md filled for a whole-diff round (#165): what `wave spawn --judge` hands any judge CLI."""
+    fields = {"PR": str(n), "REPO": repo.slug, "ISSUE": issue_field(issue, issue_file), "PATCH": str(patch), "SHA": sha,
+              "PATCH_SHA": hashlib.sha256(patch.read_bytes()).hexdigest(), "REALITY": reality["grade"],
+              "OUT": str(repo.handoffs / f"judge-{n}.json")}
+    return fill_template((TEMPLATES / "judge.md").read_text(), fields)
+
+
+def render_round_prompt(repo: Repo, n: int, issue: int | None, prev: dict, sha: str, delta: Path,
+                        issue_file: Path | None = None) -> str:
     """templates/judge-round.md with the previous findings in it: the round re-judges the delta against them."""
     tpl = (TEMPLATES / "judge-round.md").read_text()
     findings = "\n".join(f"- `{f['file']}:{f['line']}` [{f['severity']}] {f['note']}" for f in prev["findings"]) or "- (the previous verdict named no findings)"
-    fields = {"PR": str(n), "REPO": repo.slug, "ISSUE": f"#{issue}" if issue else "(the PR body names no issue)",
+    fields = {"PR": str(n), "REPO": repo.slug, "ISSUE": issue_field(issue, issue_file),
               "PREV_SHA": prev["head_sha"], "SHA": sha, "DELTA": str(delta),
               "PATCH_SHA": hashlib.sha256(delta.read_bytes()).hexdigest(),
               "REALITY": reality_note(judge_reality(delta.read_text())),
               "OUT": str(repo.handoffs / f"judge-{n}.json"), "PREV_FINDINGS": findings}
     return fill_template(tpl, fields)
+
+
+def judge_cut(repo: Repo, n: int, since: bool) -> dict:
+    """What `wave judge` and `wave spawn --judge` both do before any judge runs: write the scoped patch (the whole
+    diff `origin/<base>...head`, or with `since` the delta `<previous head>..<head>`) and its cut anchor into the
+    handoffs dir, and grade it with the reality scan. {"error": <the line to print>} when there is nothing to cut."""
+    pr = next((x for x in repo.open_prs() if x["number"] == n), None)
+    if not pr:
+        return {"error": f"{key(repo, n)}: no open PR with that number"}
+    repo.fetch()
+    head = f"origin/{pr['headRefName']}"
+    sha = repo.git(["rev-parse", head]).strip()
+    repo.handoffs.mkdir(parents=True, exist_ok=True)
+    verdict_path = repo.handoffs / f"judge-{n}.json"
+    old_verdict = None
+    if verdict_path.exists():
+        try:
+            old_verdict = json.loads(verdict_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            old_verdict = None
+    prev, ancestry = None, ""
+    if since:
+        try:
+            prev = json.loads(verdict_path.read_text())
+        except (OSError, json.JSONDecodeError) as e:
+            return {"error": f"{key(repo, n)}: --since needs a previous verdict at {verdict_path} — it re-judges the delta since that verdict — and found none ({e}); run a whole-diff `wave judge` first"}
+        problems = verdict_problems(prev)
+        if problems:
+            return {"error": f"{key(repo, n)}: {verdict_path.name} is not a valid previous verdict: " + "; ".join(problems)
+                    + " — write a fresh whole-diff verdict first (`wave judge` without --since)"}
+        patch = repo.handoffs / f"judge-{n}.delta.patch"
+        side = Path(f"{patch}.sha")
+        old_anchor = _read_anchor(side)
+        patch.write_text(repo.git(["diff", prev["head_sha"], sha]))  # the round judges <previous head>..<head>, nothing else
+        files = repo.git(["diff", "--name-only", prev["head_sha"], sha]).split()
+        ancestry = "" if repo.git_ok(["merge-base", "--is-ancestor", prev["head_sha"], sha])[0] \
+            else " — NOTE: the previous head is not an ancestor of the current head (a rebase?): this delta is the whole diff, so convergence is not measured; prefer a whole-diff round"
+    else:
+        patch = repo.handoffs / f"judge-{n}.patch"
+        side = Path(f"{patch}.sha")
+        old_anchor = _read_anchor(side)
+        patch.write_text(repo.git(["diff", f"origin/{repo.base}...{head}"]))  # base...head is by construction the diff of the files the PR touches
+        files = repo.git(["diff", "--name-only", f"origin/{repo.base}...{head}"]).split()
+    digest = hashlib.sha256(patch.read_bytes()).hexdigest()
+    side.write_text(json.dumps({"head": sha, "patch_sha": digest}))  # the cut anchor (#108): what the patch was, at what head
+    return {"pr": pr, "sha": sha, "patch": patch, "digest": digest, "files": files, "prev": prev, "ancestry": ancestry,
+            "issue": next((int(num) for _, num in CLOSES.findall(pr.get("body") or "")), None),
+            "invalidated": isinstance(old_verdict, dict) and (old_verdict.get("head_sha") != sha
+                                                              or bool(old_anchor and old_anchor.get("patch_sha") != digest)),
+            "reality": judge_reality(patch.read_text(), _deliverable_body(pr.get("body") or ""))}  # #134: zero-token, before any spawn
 
 
 def cmd_judge(default: Repo | None, a):
@@ -2794,61 +2886,17 @@ def cmd_judge(default: Repo | None, a):
     bad = 0
     for ref in a.prs:
         repo, n = parse_ref(ref, default)
-        pr = next((x for x in repo.open_prs() if x["number"] == n), None)
-        if not pr:
-            print(f"{key(repo, n)}: no open PR with that number")
+        cut = judge_cut(repo, n, a.since)
+        if cut.get("error"):
+            print(cut["error"])
             bad += 1
             continue
-        repo.fetch()
-        head = f"origin/{pr['headRefName']}"
-        sha = repo.git(["rev-parse", head]).strip()
-        repo.handoffs.mkdir(parents=True, exist_ok=True)
-        verdict_path = repo.handoffs / f"judge-{n}.json"
-        old_verdict = None
-        if verdict_path.exists():
-            try:
-                old_verdict = json.loads(verdict_path.read_text())
-            except (OSError, json.JSONDecodeError):
-                old_verdict = None
-        old_anchor = None
-        prev = None
-        if a.since:
-            prev_path = repo.handoffs / f"judge-{n}.json"
-            try:
-                prev = json.loads(prev_path.read_text())
-            except (OSError, json.JSONDecodeError) as e:
-                print(f"{key(repo, n)}: --since needs a previous verdict at {prev_path} — it re-judges the delta since that verdict — and found none ({e}); run a whole-diff `wave judge` first")
-                bad += 1
-                continue
-            problems = verdict_problems(prev)
-            if problems:
-                print(f"{key(repo, n)}: {prev_path.name} is not a valid previous verdict: " + "; ".join(problems)
-                      + " — write a fresh whole-diff verdict first (`wave judge` without --since)")
-                bad += 1
-                continue
-            delta = repo.handoffs / f"judge-{n}.delta.patch"
-            side = Path(f"{delta}.sha")
-            old_anchor = _read_anchor(side)
-            delta.write_text(repo.git(["diff", prev["head_sha"], sha]))  # the round judges <previous head>..<head>, nothing else
-            files = repo.git(["diff", "--name-only", prev["head_sha"], sha]).split()
-            patch = delta
-            ancestry = "" if repo.git_ok(["merge-base", "--is-ancestor", prev["head_sha"], sha])[0] \
-                else " — NOTE: the previous head is not an ancestor of the current head (a rebase?): this delta is the whole diff, so convergence is not measured; prefer a whole-diff round"
-        else:
-            patch = repo.handoffs / f"judge-{n}.patch"
-            side = Path(f"{patch}.sha")
-            old_anchor = _read_anchor(side)
-            patch.write_text(repo.git(["diff", f"origin/{repo.base}...{head}"]))  # base...head is by construction the diff of the files the PR touches
-            files = repo.git(["diff", "--name-only", f"origin/{repo.base}...{head}"]).split()
-        digest = hashlib.sha256(patch.read_bytes()).hexdigest()
-        side.write_text(json.dumps({"head": sha, "patch_sha": digest}))  # the cut anchor (#108): what the patch was, at what head
-        n_issue = next((int(num) for _, num in CLOSES.findall(pr.get("body") or "")), None)
+        pr, sha, patch, digest, files, n_issue, prev, reality = (cut[k] for k in (
+            "pr", "sha", "patch", "digest", "files", "issue", "prev", "reality"))
         print(f"{key(repo, n)}: patch {patch} sha256 {digest} ({len(files)} file(s): {', '.join(files) or 'none'})"
-              + (f"; its issue is #{n_issue}" if n_issue else "; its PR body names no issue") + (ancestry if a.since else ""))
-        if isinstance(old_verdict, dict) and (old_verdict.get("head_sha") != sha
-                                              or (old_anchor and old_anchor.get("patch_sha") != digest)):
+              + (f"; its issue is #{n_issue}" if n_issue else "; its PR body names no issue") + cut["ancestry"])
+        if cut["invalidated"]:
             print(f"  previous verdict invalidated: patch re-cut at {sha}")
-        reality = judge_reality(patch.read_text(), _deliverable_body(pr.get("body") or ""))  # #134: zero-token, before any spawn
         print(f"  reality scan: {reality_note(reality)}")
         if reality["grade"] == "BLOCKER":
             print(f"  JUDGE-REALITY-BLOCKER[the mechanical fake-done scan refused before any judge was spawned: "
@@ -4216,7 +4264,8 @@ def cmd_agents(default: Repo | None, a):
         z = f"zone: {zone_state(tokens_used(Path(r['worktree'])), zone)} (estimate)   " if zone else ""
         print(f"  {key(default, r['issue']):<24} {Path(r['worktree']).name:<20} "
               f"dispatched {'?' if r['age_min'] is None else r['age_min']} min ago   changed {r['idle_min']} min ago   "
-              f"{'PR #' + str(r['pr']) if r['pr'] else 'no PR':<8} {r['state']:<9} {z}{agent_verdict(r)}")
+              f"{'PR #' + str(r['pr']) if r['pr'] else 'no PR':<8} {r['state']:<9} {z}{agent_verdict(r)}"
+              + (f"   last: {m}" if (m := last_milestone(default, r['issue'])) else ""))
 
 
 def pinned_destination(g: str) -> bool:
@@ -4302,6 +4351,13 @@ def cmd_doctor(default: Repo | None, a) -> None:
             checks.append((f"the repo's own hooks can run ({len(hooks)})", not broken,
                            "; ".join(f"{h['path']}: {h['why']}" for h in broken)
                            or ", ".join(h["path"] for h in hooks), False))
+        for role in ROLES if r.cfg.get("providers") is not None else ():  # no `providers` key: auto, never a failure
+            try:
+                got = resolve_role(r.cfg, role, strict_auto=False)
+                checks.append((f"provider for `{role}` is installed", True,
+                               f"{got['name']} at {got['path']}" if got else "auto: none installed — the host's own agents", True))
+            except SystemExit as e:  # a named provider that cannot run: the ✗ names it (PROVIDER-*), `wave providers` shows all
+                checks.append((f"provider for `{role}` is installed", False, str(e), True))
         checks.append(("protected paths declared", bool(r.protected), ", ".join(r.protected) or "none: verify cannot guard anything — `repos add . --protected <paths>`", False))
         hdata, hwhy = load_settings(r.root / ".claude" / "settings.json")
         hstate = guard_health(guard_entries(hdata, r.root) if hdata is not None else {}, r.root)
@@ -4564,6 +4620,341 @@ def cmd_hooks(default: Repo | None, a) -> None:
     print("Seat progress without running a command: add the setwave segment to your statusLine — one paste, chained after your current statusline, never replacing it; the exact snippet and the removal note: statusline/README.md in the plugin.")
 
 
+# ---------------------------------------------------------------- providers & spawn (#165)
+
+# The agent CLIs a role runs on. Every flag below was read off the CLI's own `--help` on 2026-12-15 (claude 2.1.347,
+# codex-cli 0.128.0, opencode 2.5.1, cursor-agent 2025.09.12) — verified locally as flags; no argv here was run with a
+# real prompt by the tests or by its author. Tokens: `{prompt}` the prompt text (one argv item, never a shell word),
+# `{model_args}` the model flag pair (dropped when no model is named), `{worktree}` the directory the agent works in
+# (the issue worktree; the repo root for the judge), `{gitdir}` the repo's common git dir, `{handoffs}` the handoffs
+# dir, `{out}` the verdict file. `stdin`: the prompt goes on stdin. `host_env`: what the CLI exports to the commands it
+# runs — `auto` reads it to know its host (CLAUDECODE seen live; OPENCODE, CURSOR_AGENT and CODEX_THREAD_ID read off
+# the installed binaries' strings, not seen in a live session). `judge_barrier`: what keeps the judge read-only —
+# `tools` (an allow-list of tools), `sandbox` (an OS sandbox), `prompt` (nothing but the prompt's rule).
+# `verdict`: `file` (the judge writes {out}) or `last-message` (the CLI itself writes the judge's final message to {out}).
+# No preset carries a `--dangerously-*` flag: claude gets acceptEdits plus an allow-list, codex the workspace-write
+# sandbox (network on, so it can push), opencode `--auto` and cursor-agent `--force` (their least permissive headless
+# mode that still runs the gate), and the judge never gets the implementer's auto-approval.
+PROVIDERS = {
+    "claude": {
+        "bin": "claude", "host_env": ["CLAUDECODE"], "model_args": ["--model", "{model}"],
+        "implementer": ["claude", "-p", "{prompt}", "{model_args}", "--permission-mode", "acceptEdits",
+                        "--allowedTools", "Bash,Edit,Write,Read,Grep,Glob"],
+        "judge": ["claude", "-p", "{prompt}", "{model_args}", "--tools", "Read,Grep,Glob,Write",
+                  "--allowedTools", "Read,Grep,Glob,Write", "--permission-mode", "acceptEdits", "--add-dir", "{handoffs}"],
+        "judge_barrier": "tools", "verdict": "file", "resume": ["claude", "-p", "--resume", "<session-id>"],
+        "transcripts": "~/.claude/projects",
+    },
+    "codex": {
+        "bin": "codex", "host_env": ["CODEX_THREAD_ID", "CODEX_SANDBOX"], "model_args": ["-m", "{model}"], "stdin": True,
+        "implementer": ["codex", "exec", "{model_args}", "-C", "{worktree}", "-s", "workspace-write",
+                        "--add-dir", "{gitdir}", "--add-dir", "{handoffs}",
+                        "-c", "sandbox_workspace_write.network_access=true", "-"],
+        "judge": ["codex", "exec", "{model_args}", "-C", "{worktree}", "-s", "read-only", "-o", "{out}", "-"],
+        "judge_barrier": "sandbox", "verdict": "last-message", "resume": ["codex", "exec", "resume", "--last"],
+        "transcripts": None,  # ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl is not keyed by the worktree: a gap
+    },
+    "opencode": {
+        "bin": "opencode", "host_env": ["OPENCODE"], "model_args": ["--model", "{model}"],
+        "implementer": ["opencode", "run", "{model_args}", "--auto", "{prompt}"],
+        "judge": ["opencode", "run", "{model_args}", "{prompt}"],
+        "judge_barrier": "prompt", "verdict": "file", "resume": ["opencode", "run", "--continue"],
+        "transcripts": None,  # sessions live in sqlite: a gap
+    },
+    "cursor-agent": {
+        "bin": "cursor-agent", "host_env": ["CURSOR_AGENT"], "model_args": ["--model", "{model}"],
+        "implementer": ["cursor-agent", "-p", "--output-format", "text", "{model_args}", "--force", "{prompt}"],
+        "judge": ["cursor-agent", "-p", "--output-format", "text", "{model_args}", "{prompt}"],
+        "judge_barrier": "prompt", "verdict": "file", "resume": ["cursor-agent", "--resume", "<chat-id>"],
+        "transcripts": None,
+    },
+}
+ROLES = ("implementer", "judge")
+CUSTOM_TOKENS = {"prompt", "model", "worktree"}  # the only placeholders a custom provider's command may carry
+ARG_TOKEN = re.compile(r"\{([^{}]*)\}")
+BARRIERS = {"tools": "tool allow-list (Read, Grep, Glob, Write)", "sandbox": "read-only OS sandbox",
+            "prompt": "the prompt's rule only — the CLI offers no read-only switch here"}
+LAST_MESSAGE_NOTE = ("\n\n## How this CLI returns the verdict\n\nThe sandbox is read-only: you cannot write `{out}` yourself. "
+                     "Your final message IS the verdict — the JSON object alone, no prose around it; the CLI writes that "
+                     "message to `{out}`.\n")
+
+
+def provider_refuse(code: str, why: str):
+    raise SystemExit(f"{code}: {why}")
+
+
+def provider_table(cfg: dict) -> dict[str, dict]:
+    """Presets plus the custom providers of `.wave.json`/registry `providers` ({"<name>": {"command": [...]}}): a
+    custom command is an argv list with only {prompt}, {model}, {worktree} in it — no {prompt} means stdin."""
+    conf = cfg.get("providers") or {}
+    if not isinstance(conf, dict):
+        provider_refuse("PROVIDER-INVALID", f"`providers` must be an object, got {type(conf).__name__}")
+    table = dict(PROVIDERS)
+    for name, spec in conf.items():
+        if name in ROLES:
+            continue
+        if name in PROVIDERS or name == "auto":
+            provider_refuse("PROVIDER-INVALID", f"custom provider `{name}` reuses a preset name — pick another")
+        cmd = spec.get("command") if isinstance(spec, dict) else None
+        if not (isinstance(cmd, list) and cmd and all(isinstance(x, str) and x for x in cmd)):
+            provider_refuse("PROVIDER-INVALID", f'custom provider `{name}` needs {{"command": ["bin", "arg", ...]}}, '
+                                                "an argv list of non-empty strings")
+        bad = sorted({m for x in cmd for m in ARG_TOKEN.findall(x)} - CUSTOM_TOKENS)
+        if bad:
+            provider_refuse("PROVIDER-PLACEHOLDER", f"custom provider `{name}` uses {', '.join('{' + b + '}' for b in bad)}"
+                                                    f" — only {{prompt}}, {{model}}, {{worktree}} exist")
+        table[name] = {"bin": cmd[0], "custom": True, "host_env": [], "implementer": cmd, "judge": cmd,
+                       "stdin": not any("{prompt}" in x for x in cmd), "judge_barrier": "prompt", "verdict": "file",
+                       "resume": None, "transcripts": None}
+    return table
+
+
+def parse_role(value, role: str) -> tuple[str, str | None]:
+    """`"codex"`, `"claude:sonnet"`, `"opencode:anthropic/claude-sonnet-4"` or {"name", "model"} -> (name, model)."""
+    if value is None:
+        return "auto", None
+    if isinstance(value, str) and value.strip():
+        name, _, model = value.strip().partition(":")
+        return name, model or None
+    if isinstance(value, dict) and isinstance(value.get("name"), str) and value["name"] \
+            and isinstance(value.get("model"), (str, type(None))):
+        return value["name"], value.get("model") or None
+    provider_refuse("PROVIDER-INVALID", f'`providers.{role}` must be "name", "name:model" or {{"name", "model"}}, got {value!r}')
+
+
+def installed(spec: dict, env: dict | None = None) -> str | None:
+    return shutil.which(spec["bin"], path=(env or os.environ).get("PATH"))
+
+
+def resolve_role(cfg: dict, role: str, env: dict | None = None, name: str | None = None, model: str | None = None,
+                 strict_auto: bool = True) -> dict | None:
+    """The provider and model a role runs on. `name` (a --provider flag or the stamp) wins over the config; `auto`
+    is the host this runs inside (by its env), else the first installed preset in PROVIDERS order. Refuses early:
+    PROVIDER-UNKNOWN, PROVIDER-NOT-FOUND, PROVIDER-NONE (auto found nothing — None instead when not strict_auto)."""
+    env = os.environ if env is None else env
+    table = provider_table(cfg)
+    conf = cfg.get("providers") or {}
+    origin = "flag" if name else "config"
+    if not name:
+        name, cmodel = parse_role(conf.get(role), role)
+        model = model or cmodel
+        origin = "config" if role in conf and name != "auto" else "auto"
+    if name == "auto":
+        host = next((p for p, s in PROVIDERS.items() if any(env.get(v) for v in s["host_env"]) and installed(s, env)), None)
+        first = host or next((p for p, s in PROVIDERS.items() if installed(s, env)), None)
+        if not first:
+            if not strict_auto:
+                return None
+            provider_refuse("PROVIDER-NONE", f"`{role}` is auto and none of {', '.join(PROVIDERS)} is on PATH — install "
+                                             "one or declare a custom provider in `.wave.json` `providers`")
+        name, origin = first, f"auto ({'host' if host else 'first installed'})"
+    if name not in table:
+        provider_refuse("PROVIDER-UNKNOWN", f"`{name}` for `{role}` is neither a preset ({', '.join(PROVIDERS)}) nor a "
+                                            "custom provider declared in `providers`")
+    path = installed(table[name], env)
+    if not path:
+        provider_refuse("PROVIDER-NOT-FOUND", f"`{name}` for `{role}`: `{table[name]['bin']}` is not on PATH")
+    return {"role": role, "name": name, "model": model, "origin": origin, "path": path, "spec": table[name]}
+
+
+def provider_note(repo: "Repo") -> str:
+    """The prompt's `{{PROVIDER}}`: the implementer's provider and model, or the host's own when none resolves."""
+    r = resolve_role(repo.cfg, "implementer", strict_auto=False)
+    if not r:
+        return "the host's own (no provider CLI resolved — `wave providers`)"
+    return f"`{r['name']}`" + (f", model `{r['model']}`" if r["model"] else ", the CLI's default model") + f" ({r['origin']})"
+
+
+def progress_file(repo: "Repo", n: int) -> Path:
+    """Where an agent appends its milestone lines (#165): the handoffs dir, never the worktree."""
+    return repo.handoffs / f"{n}.progress.log"
+
+
+def last_milestone(repo: "Repo", n: int) -> str | None:
+    try:
+        lines = [x for x in progress_file(repo, n).read_text(errors="replace").splitlines() if x.strip()]
+    except OSError:
+        return None
+    return lines[-1].strip()[:80] if lines else None
+
+
+def build_argv(r: dict, role: str, values: dict[str, str]) -> list[str]:
+    """The role's argv with every token filled in one pass (a substituted prompt is never re-scanned for tokens)."""
+    spec, model = r["spec"], r["model"]
+    if model is None and any("{model}" in x for x in spec[role]):
+        provider_refuse("PROVIDER-NO-MODEL", f"custom provider `{r['name']}` uses {{model}} and no model was named — "
+                                             f"`\"{r['name']}:<model>\"` or --model")
+    vals = {**values, "model": model or ""}
+    out: list[str] = []
+    for x in spec[role]:
+        if x == "{model_args}":
+            out += [ARG_TOKEN.sub(lambda m: vals[m.group(1)], y) for y in spec["model_args"]] if model else []
+        else:
+            out.append(ARG_TOKEN.sub(lambda m: vals[m.group(1)], x))
+    return out
+
+
+def shown_argv(argv: list[str], prompt: str, where: Path) -> list[str]:
+    """argv for the eye: the prompt item (kilobytes) named by its file instead."""
+    return [x.replace(prompt, f"<contents of {where}>") if prompt else x for x in argv]
+
+
+def git_common_dir(repo: "Repo") -> Path:
+    """Where a worktree's commits land (`.git` of the main checkout): the codex sandbox must be able to write it."""
+    return (repo.root / repo.git(["rev-parse", "--git-common-dir"]).strip()).resolve()
+
+
+def provider_version(spec: dict) -> str:
+    if spec.get("custom"):
+        return "-"  # ponytail: a custom bin may not know --version; it is the owner's to vouch for
+    try:
+        p = subprocess.run([spec["bin"], "--version"], capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"? ({type(e).__name__})"
+    return ((p.stdout or p.stderr).strip().splitlines() or ["?"])[-1].strip()
+
+
+def cmd_providers(default: Repo | None, a):
+    """Every provider (presets and custom), whether it is installed and its version, and what each role resolves to."""
+    cfg = default.cfg if default else {}
+    table = provider_table(cfg)
+    roles = {}
+    for role in ROLES:
+        try:
+            r = resolve_role(cfg, role)
+            roles[role] = {"provider": r["name"], "model": r["model"], "origin": r["origin"],
+                           "judge_barrier": r["spec"]["judge_barrier"] if role == "judge" else None}
+        except SystemExit as e:
+            roles[role] = {"error": str(e)}
+    rows = []
+    for name, spec in table.items():
+        path = installed(spec)
+        rows.append({"name": name, "bin": spec["bin"], "installed": bool(path), "path": path,
+                     "version": provider_version(spec) if path else None,
+                     "kind": "custom" if spec.get("custom") else "preset (flags verified locally)",
+                     "roles": [role for role, v in roles.items() if v.get("provider") == name],
+                     "judge_barrier": spec["judge_barrier"], "resume": spec["resume"], "transcripts": spec["transcripts"]})
+    if a.json:
+        print(json.dumps({"providers": rows, "roles": roles}, indent=2))
+        return
+    print(f"{'provider':<14} {'installed':<10} {'version':<26} {'roles':<20} kind")
+    for r in rows:
+        print(f"{r['name']:<14} {'yes' if r['installed'] else 'no':<10} {(r['version'] or '-')[:25]:<26} "
+              f"{','.join(r['roles']) or '-':<20} {r['kind']}")
+    for role, v in roles.items():
+        print(f"  {role}: " + (v["error"] if "error" in v else
+                               f"{v['provider']} (model {v['model'] or 'default'}; origin {v['origin']})"
+                               + (f"; read-only barrier: {BARRIERS[v['judge_barrier']]}" if v["judge_barrier"] else "")))
+
+
+def unfence(text: str) -> str:
+    """A verdict sent as the last message may come wrapped in a ``` fence: the fence goes, nothing else changes."""
+    s = text.strip()
+    if s.startswith("```") and s.endswith("```"):
+        s = s.split("\n", 1)[1] if "\n" in s else ""
+        s = s[: s.rfind("```")].strip()
+    return s + "\n"
+
+
+def run_provider(argv: list[str], cwd: Path, stdin_text: str | None, timeout: int | None) -> int:
+    """Run the CLI, its output streamed straight through; argv is a list, never a shell string."""
+    try:
+        p = subprocess.run(argv, cwd=cwd, text=True, timeout=timeout or None,
+                           input=stdin_text, stdin=None if stdin_text is not None else subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        print(f"spawn: {argv[0]} ran past --timeout {timeout}s and was stopped", file=sys.stderr)
+        return 124
+    except OSError as e:
+        print(f"spawn: could not start {argv[0]}: {e}", file=sys.stderr)
+        return 127
+    return p.returncode
+
+
+def spawn_manifest(a, r: dict, argv: list[str], cwd: Path, prompt: str, prompt_path: Path) -> bool:
+    """--json / --dry-run: print what would run and say so; True when nothing is to run."""
+    manifest = {"provider": r["name"], "model": r["model"], "origin": r["origin"], "role": r["role"],
+                "argv": shown_argv(argv, prompt, prompt_path), "cwd": str(cwd), "prompt": str(prompt_path),
+                "stdin": bool(r["spec"].get("stdin"))}
+    if a.json:
+        print(json.dumps(manifest, indent=2))
+        return True
+    if a.dry_run:
+        print(f"dry run: {r['role']} on {r['name']} (model {r['model'] or 'default'}; {r['origin']}), cwd {cwd}"
+              + (f", prompt on stdin from {prompt_path}" if manifest["stdin"] else ""))
+        print("  " + shlex.join(manifest["argv"]))
+        return True
+    return False
+
+
+def cmd_spawn(default: Repo | None, a):
+    """Run a role's provider headless: the implementer in the issue's worktree on its dispatch prompt, or with
+    --judge the judge on a PR's rendered judge prompt, validated by judge_check (exit 0 only on a valid, non-blocking verdict)."""
+    if a.judge:
+        return spawn_judge(default, a)
+    repo, n = parse_ref(a.target, default)
+    wt = repo.worktree(n)
+    stamp = stamp_of(wt) if wt.exists() else {}
+    if not stamp:
+        raise SystemExit(f"SPAWN-NO-DISPATCH: {key(repo, n)} has no dispatched worktree at {wt} — `wave dispatch {n}` first")
+    prompt_path = Path(stamp.get("prompt") or repo.handoffs / f"{n}.md")
+    if not prompt_path.is_file():
+        raise SystemExit(f"SPAWN-NO-PROMPT: {prompt_path} is not a file — `wave dispatch {n} --force` rewrites it")
+    name = a.provider or stamp.get("provider")
+    r = resolve_role(repo.cfg, "implementer", name=name,
+                     model=a.model or (stamp.get("model") if not a.provider else None))
+    if not a.provider and stamp.get("provider"):
+        r["origin"] = "stamp"
+    prompt = prompt_path.read_text()
+    argv = build_argv(r, "implementer", {"prompt": prompt, "worktree": str(wt), "handoffs": str(repo.handoffs),
+                                         "gitdir": str(git_common_dir(repo)), "out": ""})
+    if spawn_manifest(a, r, argv, wt, prompt, prompt_path):
+        return
+    stamp.update({"provider": r["name"], "model": r["model"], "spawned_at": now_iso()})
+    (wt / STAMP).write_text(json.dumps(stamp, indent=2) + "\n")
+    print(f"{key(repo, n)}: spawning {r['name']} (model {r['model'] or 'default'}) in {wt}", file=sys.stderr, flush=True)
+    sys.exit(run_provider(argv, wt, prompt if r["spec"].get("stdin") else None, a.timeout))
+
+
+def spawn_judge(default: Repo | None, a):
+    repo, n = parse_ref(a.target, default)
+    cut = judge_cut(repo, n, a.since)
+    if cut.get("error"):
+        raise SystemExit(cut["error"])
+    if cut["reality"]["grade"] == "BLOCKER":
+        raise SystemExit(f"JUDGE-REALITY-BLOCKER: {reality_note(cut['reality'])} — no judge spawned; fix the diff")
+    r = resolve_role(repo.cfg, "judge", name=a.provider, model=a.model)
+    issue_file = None
+    if cut["issue"]:
+        issue_file = repo.handoffs / f"judge-{n}.issue.md"
+        issue_file.write_text(repo.issue(cut["issue"]).get("body") or "")  # the judge may have no gh: the body on disk
+    prompt = (render_round_prompt(repo, n, cut["issue"], cut["prev"], cut["sha"], cut["patch"], issue_file) if a.since
+              else render_judge_prompt(repo, n, cut["issue"], cut["sha"], cut["patch"], cut["reality"], issue_file))
+    out = repo.handoffs / f"judge-{n}.json"
+    if r["spec"]["verdict"] == "last-message":
+        prompt += LAST_MESSAGE_NOTE.format(out=out)
+    prompt_path = repo.handoffs / f"judge-{n}.prompt.md"
+    prompt_path.write_text(prompt)
+    argv = build_argv(r, "judge", {"prompt": prompt, "worktree": str(repo.root), "handoffs": str(repo.handoffs),
+                                   "gitdir": str(git_common_dir(repo)), "out": str(out)})
+    if spawn_manifest(a, r, argv, repo.root, prompt, prompt_path):
+        return
+    if out.exists():  # moved aside, never deleted: a verdict this run did not write can never stand in for one it did
+        out.replace(repo.handoffs / f"judge-{n}.prev.json")
+    print(f"{key(repo, n)}: judging on {r['name']} (model {r['model'] or 'default'}); read-only barrier: "
+          f"{BARRIERS[r['spec']['judge_barrier']]}", file=sys.stderr, flush=True)
+    rc = run_provider(argv, repo.root, prompt if r["spec"].get("stdin") else None, a.timeout)
+    if rc != 0:
+        print(f"  the judge CLI exited {rc}", file=sys.stderr)
+    if r["spec"]["verdict"] == "last-message" and out.exists():
+        out.write_text(unfence(out.read_text()))
+    jc = judge_check(repo, n, cut["sha"], round_=a.since, body=cut["pr"].get("body") or "")
+    if jc["flag"] is None:
+        print(f"  verdict {jc['verdict']} at {cut['sha'][:7]} — valid, not blocking; `merge` re-checks the sha before merging")
+        sys.exit(0)
+    print(f"  {jc['flag']}[{jc['detail']}]")
+    sys.exit(1)
+
+
 # ---------------------------------------------------------------- guarantees
 
 GUARANTEES = [
@@ -4611,7 +5002,11 @@ GUARANTEES = [
     ("adopt refuses to create an epic whose title an issue already carries: an open one is reused, a closed one refuses with ADOPT-TITLE-EXISTS and the ref (--epic N is the explicit door into it, reopening is the owner's call)", "cmd_adopt", 'ADOPT-TITLE-EXISTS: "M1" is o/r#30 (closed) — pass --epic 30 to adopt into it explicitly', True),
     ("every open leaf is in exactly one state", "candidates (assert)", "blocked | in-progress | done-unclosed | agent-exhausted | worktree | ready", True),
     ("an open issue whose every Done-when item is ticked or struck is never dispatched", "candidates + premises_for", "done-unclosed: ... close it or add an item", True),
-    ("verify flags AI attribution in body or commits", "verify_one", "AI-ATTRIBUTION", True),
+    ("verify flags AI attribution of any provider in body or commits (#165): a Co-authored-by naming Claude, Codex/OpenAI, Gemini, Copilot, Cursor, OpenCode, Aider, Amp, Crush, Goose, Continue or Devin, a `Generated with/by [X]` naming one, noreply@anthropic.com / noreply@openai.com; prose (`written with care`) and human co-authors never match", "verify_one -> ATTRIBUTION", "AI-ATTRIBUTION; tests/test_providers.py: one positive per provider, the negatives", True),
+    ("a role runs on a named provider or on `auto`, never on a guess (#165): `providers` in `.wave.json`/registry maps implementer/judge to `name`, `name:model` or {name, model}; auto is the host (by its env), else the first installed preset; a bad config refuses early by code — PROVIDER-UNKNOWN, PROVIDER-NOT-FOUND, PROVIDER-NONE, PROVIDER-INVALID, PROVIDER-PLACEHOLDER (a custom command carries only {prompt}, {model}, {worktree}), PROVIDER-NO-MODEL; doctor ✗ names a configured provider that is not installed; dispatch stamps provider and model; `wave providers` shows all", "resolve_role, provider_table, cmd_dispatch, cmd_doctor, cmd_providers", "tests/test_providers.py: every code; auto by host then first installed; the stamp; the doctor ✗", True),
+    ("`wave spawn <issue>` runs the implementer CLI as an argv list (never a shell), the prompt one argv item filled in one pass, in the issue worktree, and exits with the CLI's exit code; no preset carries a `--dangerously-*` flag; --dry-run and --json run nothing", "cmd_spawn -> build_argv, run_provider", "tests/test_providers.py: the prompt's $(...) never runs; exit 7 propagates; codex reads stdin; dry run and manifest run nothing", True),
+    ("`wave spawn --judge <PR>` renders judge.md (judge-round.md with --since) with every placeholder filled, runs the judge CLI with its read-only barrier (claude: tool allow-list; codex: read-only sandbox, verdict as last message; others: the prompt only), moves an existing verdict aside first so it can never stand in for this run, and exits 0 only when judge_check finds a valid non-blocking verdict", "spawn_judge -> judge_cut, render_judge_prompt, judge_check", "tests/test_providers.py: pass exits 0; a blocking verdict exits 1; no verdict written exits 1 (JUDGE-MISSING) with the old one in judge-<PR>.prev.json", True),
+    ("an agent's milestones go to `<handoffs>/<N>.progress.log`, outside the worktree, on any host; SendMessage is the optional second channel; `wave agents` shows the last line", "render_prompt {{PROGRESS}}, templates/agent.md 4.1, cmd_agents -> last_milestone", "tests/test_providers.py: the path is the handoffs dir and the prompt names it", True),
     ("verify flags protected paths touched", "verify_one", "PROTECTED:<paths>", True),
     ("verify flags a PR closing a parent or a still-blocked issue", "verify_one", "CONTRADICTION[...]", True),
     ("verify refuses a PR whose body or any commit message closes an issue other than its own", "verify_one (+ cmd_merge)", "CLOSES-OTHER[<body or commit>: <the keyword and its ref>]", True),
@@ -4998,7 +5393,7 @@ def main(argv=None):
     x.add_argument("--check", action="store_true", help="exit 1 when an agent is stalled or likely dead, printing SendMessage (gate in foreground) or dispatch --force --respawn")
     x.add_argument("--watch", action="store_true", help="keep watching, printing each new stall or death once and never ending — one false hit consumes nothing; GitHub is re-asked every cycle")
     x.add_argument("--once", action="store_true", help="with --watch: exit 1 with the first hit's line instead of keeping watch — the ending is the notification, re-arm after handling")
-    x.add_argument("--transcripts", metavar="DIR", help="a Claude Code projects dir (e.g. ~/.claude/projects): a seat's newest session transcript counts as activity, so a thinking agent with a still worktree is working, never stalled")
+    x.add_argument("--transcripts", metavar="DIR", action="append", help="a Claude Code projects dir (e.g. ~/.claude/projects), repeatable or comma-separated: a seat's newest session transcript in any of them counts as activity, so a thinking agent with a still worktree is working, never stalled")
     x.add_argument("--every", default="5m", metavar="N", help="watch poll interval: 45s | 5m | 1h | bare seconds (default 5m)")
     x = s.add_parser("prompt", help="print the agent prompt for one issue"); x.add_argument("issue"); x.add_argument("--parallel", type=int, default=4); x.add_argument("--budget", type=int, metavar="TOKENS", help="token ceiling the prompt carries (default: `budget` in .wave.json)")
     x = s.add_parser("verify", help="check PRs: attribution, protected paths, CI, mergeability, worktree"); x.add_argument("prs", nargs="*"); x.add_argument("--epic"); x.add_argument("--json", action="store_true")
@@ -5018,6 +5413,11 @@ def main(argv=None):
     x = s.add_parser("hooks", help="guard hooks: install [--dry-run] writes them into the project's .claude/settings.json (idempotent, backed up); status: active | missing | missing target | untrusted | broken; install --check: each guard's target and whether it exists")
     x.add_argument("action", choices=["install", "status"]); x.add_argument("--dry-run", action="store_true")
     x.add_argument("--check", action="store_true", help="with install: list each guard's target and whether it exists, write nothing; exit 1 when one is missing")
+    x = s.add_parser("providers", help="every agent CLI preset and custom provider: installed, version, the roles it resolves to and from where (config/auto)"); x.add_argument("--json", action="store_true")
+    x = s.add_parser("spawn", help="run the implementer CLI headless in an issue's worktree on its dispatch prompt (exit code propagated); --judge <PR> runs the judge CLI and validates its verdict")
+    x.add_argument("target", help="the issue (or with --judge, the PR)"); x.add_argument("--judge", action="store_true", help="target is a PR: render templates/judge.md (judge-round.md with --since), run the judge provider, exit 0 only on a valid non-blocking verdict")
+    x.add_argument("--since", action="store_true", help="with --judge: a round over the delta since the previous verdict"); x.add_argument("--provider", help="override the configured provider for this run"); x.add_argument("--model", help="override the model for this run")
+    x.add_argument("--dry-run", action="store_true", help="print the argv and cwd, run nothing"); x.add_argument("--json", action="store_true", help="print the manifest {provider, model, argv, cwd, prompt}, run nothing"); x.add_argument("--timeout", type=int, metavar="SECONDS", help="stop the CLI after this long (exit 124); default none")
     x = s.add_parser("stats", help="what the log says: runs, durations, failures per command")
     x = s.add_parser("guarantees", help="every promise the plugin makes, where it is enforced, whether a test pins it"); x.add_argument("--json", action="store_true")
 
@@ -5041,7 +5441,7 @@ def main(argv=None):
      "verify": cmd_verify, "judge": cmd_judge, "order": cmd_order, "merge": cmd_merge, "resolve": cmd_resolve, "close-parents": cmd_close_parents,
              "cleanup": cmd_cleanup, "status": cmd_status, "lint": cmd_lint, "plan": cmd_plan, "adopt": cmd_adopt, "why": cmd_why, "doctor": cmd_doctor,
              "agents": cmd_agents, "tick": cmd_tick, "prepare": cmd_prepare, "amend": cmd_amend, "sweep": cmd_sweep, "hooks": cmd_hooks,
-         "release": cmd_release, "guarantees": cmd_guarantees}[a.cmd](default, a)
+         "release": cmd_release, "guarantees": cmd_guarantees, "providers": cmd_providers, "spawn": cmd_spawn}[a.cmd](default, a)
     except SystemExit as e:
         exit_code = e.code if isinstance(e.code, int) else 1
         raise
