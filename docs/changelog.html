@@ -100,7 +100,23 @@
   <div class="wrap narrow">
 
     <article class="entry latest">
-      <div class="meta"><span class="ver">0.12.0</span><time datetime="2026-12-15">2026-12-15</time><span class="tag">Latest</span></div>
+      <div class="meta"><span class="ver">0.12.1</span><time datetime="2026-12-17">2026-12-17</time><span class="tag">Latest</span></div>
+      <h2>Guards, planning and judge fixes</h2>
+      <ul>
+        <li><b>Guards</b> — <code>git clean</code> refused even with split or long <code>--force</code> flags (#170).</li>
+        <li><b>Planning</b> — the plan survives a partial run: incremental <code>numbers.json</code>, retry on GitHub 5xx, resume by title (#171).</li>
+        <li><b>Judge</b> — a round verdict is validated by provenance and <code>--since</code> refuses the empty re-cut (#172); <code>judge_check</code> grounds the blocking finding's quote in the cited file (#175).</li>
+        <li><b>Candidates</b> — a leaf is held back by its ancestors' open blockers (#173).</li>
+        <li><b>Diffs</b> — PR diffs are cut against the PR's own base (#174).</li>
+        <li><b>Gates</b> — an honest round's empty concerns is accepted, and the repo's <code>.wave.json</code> gate beats a stale registry gate (#176).</li>
+        <li><b>Hooks</b> — <code>hooks install</code> writes <code>.claude/settings.local.json</code> by default and <code>hooks status</code> reads all three settings files (#177).</li>
+        <li>741 tests, 137 guarantees (128 pinned).</li>
+      </ul>
+      <a class="rel" href="https://github.com/CarlosDanielDev/setwave/releases/tag/v0.12.1">Release notes ↗</a>
+    </article>
+
+    <article class="entry">
+      <div class="meta"><span class="ver">0.12.0</span><time datetime="2026-12-15">2026-12-15</time></div>
       <h2>Any agent CLI, and faster data reads</h2>
       <ul>
         <li><b>Any provider</b> — presets for Claude Code, Codex, OpenCode and Cursor Agent, plus custom providers (<code>{prompt}</code>, <code>{model}</code>, <code>{worktree}</code>). <code>providers.implementer</code> and <code>providers.judge</code> in <code>.wave.json</code> pick the CLI per role; <code>wave providers</code> lists them, <code>wave spawn &lt;issue&gt;</code> and <code>wave spawn --judge &lt;PR&gt;</code> run a seat in any of them.</li>
