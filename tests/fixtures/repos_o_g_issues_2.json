@@ -1,0 +1,10 @@
+{
+  "id": 3002,
+  "number": 2,
+  "title": "Ready leaf",
+  "state": "open",
+  "body": "The gate comes from the repo's own declaration.\n\n## Done when\n\n- [ ] it works\n",
+  "labels": [],
+  "html_url": "https://github.com/o/g/issues/2",
+  "repository_url": "https://api.github.com/repos/o/g"
+}
