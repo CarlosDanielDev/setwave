@@ -37,7 +37,7 @@ FORBIDDEN = [
     (re.compile(r"\bgit\s+reflog\s+expire\b"), "the reflog is the undo log: let its entries expire on their own instead"),
     (re.compile(r"\bgit\s+stash\b"), "commit the work to a branch instead"),
     (re.compile(r"\bgit\s+reset\s+--hard\b"), "discard file edits with `git checkout -- <paths>`, undo commits by reverting them instead"),
-    (re.compile(r"\bgit\s+clean\s+-\w*f"), "list first with `git clean -n`, then delete the files you actually named instead"),
+    (re.compile(r"\bgit\s+clean\b[^|;&]*(?:\s-\w*f|\s--force\b)"), "list first with `git clean -n`, then delete the files you actually named instead"),
     (re.compile(r"\bgit\s+push\b[^|;&]*(?:--force(?:-with-lease)?\b|\s-f\b)"), "a force push rewrites shared history: push a new branch instead"),
     (re.compile(r"\bgit\s+branch\s+-\w*D\b"), "`git branch -d` (lowercase) refuses unmerged work — use it instead"),
 ]

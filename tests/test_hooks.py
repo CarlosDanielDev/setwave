@@ -132,6 +132,14 @@ class ForbiddenGit(unittest.TestCase):
                 self.assertIn("forbidden-git-guard", p.stderr)
                 self.assertIn("instead", p.stderr)
 
+    def test_denies_clean_with_split_or_long_force_flags(self):
+        # issue #125: the force flag may sit in a later cluster or as the long form; the guard refuses it all the same
+        for cmd in ("git clean -d -f build", "git clean -n -f", "git clean --force -d build", "git clean --force"):
+            with self.subTest(cmd=cmd):
+                p = run_guard("forbidden-git", bash_event(cmd))
+                self.assertEqual(p.returncode, 2, f"accepted: {cmd}")
+                self.assertIn("instead", p.stderr)
+
     def test_allows_the_harmless_forms(self):
         for cmd in self.ALLOWED:
             with self.subTest(cmd=cmd):
