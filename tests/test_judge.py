@@ -329,11 +329,24 @@ class Docs(unittest.TestCase):
         text = (self.REPO / "templates" / "judge-round.md").read_text()
         self.assertIn("JUDGE-EVIDENCE", text, "a round verdict's blocking finding is gated exactly the same")
 
+    def test_the_judge_template_says_the_quote_is_verified(self):
+        # #139: the template is the judge's only reading of the rule — it must say the kernel checks
+        # the quote against the cited file, so an invented excerpt never survives a round
+        text = (self.REPO / "templates" / "judge.md").read_text()
+        self.assertIn("verifies the quote against the cited file", text)
+
     def test_the_guarantees_table_pins_the_evidence_gate(self):
         row = next(r for r in wave.GUARANTEES if "JUDGE-EVIDENCE" in r[2])
         self.assertTrue(row[3], "the promise is pinned by a test")
         self.assertIn("never", row[0], "refuse, never a silent demotion — the issue's ADR call")
         self.assertIn("nits", row[0], "nits never need evidence and never block")
+
+    def test_the_guarantees_table_pins_quote_grounding(self):
+        # #139, item 4: the grounding promise has its own row, pinned by a test
+        rows = [r for r in wave.GUARANTEES if "quote not found in the cited file" in r[2]]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertTrue(rows[0][3], "the promise is pinned by a test")
+        self.assertIn("whitespace", rows[0][0], "the normalization whitelist is part of the promise")
 
     def test_the_guarantees_table_pins_the_patch_anchor(self):
         # #108, item 3, gated at the wave's final review: the patch-anchor promise has its row
@@ -761,6 +774,76 @@ class RoundDeadlock(unittest.TestCase):
         text = (WAVE.parent.parent / "templates" / "judge-round.md").read_text()
         self.assertIn('"patch_sha": "{{PATCH_SHA}}"', text, "the judge's contract is unchanged: it copies the delta's sha256")
         self.assertIn("Copy it verbatim into the verdict's `patch_sha`", text)
+
+
+class QuoteGrounding(unittest.TestCase):
+    """#139: the quote is the tamper-evident half of the evidence gate — `judge_check` verifies it against
+    the cited file, re-read read-only at the verdict's head, as a substring after one normalization: runs
+    of whitespace collapse to a single space (spaces, tabs, newlines, leading and trailing); case,
+    punctuation and the words themselves are compared exactly, never normalized. An invented quote is
+    refused with JUDGE-EVIDENCE and the reason "quote not found in the cited file", exactly like a
+    blocking finding without a quote; so is a citation to a file the verdict's head does not have. Nits
+    are never grounded (#139 out of scope)."""
+
+    def tearDown(self):
+        VERDICT.unlink(missing_ok=True)
+
+    def seed(self, findings, verdict="concerns"):
+        HANDOFFS.mkdir(parents=True, exist_ok=True)
+        VERDICT.write_text(json.dumps({"verdict": verdict, "head_sha": head_sha(), "reality": "clean", "findings": findings}))
+
+    def blocking(self, **extra):
+        return {"file": "g.txt", "line": 1, "severity": "blocking", "note": "the seeded fault",
+                "evidence": "verified", "quote": "g", **extra}
+
+    def test_a_real_quote_passes_the_grounding_gate(self):
+        self.seed([self.blocking()], verdict="fail")
+        p = run_wave("judge", "20")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("JUDGE-FAIL", p.stdout)
+        self.assertNotIn("JUDGE-EVIDENCE", p.stdout)
+
+    def test_an_invented_quote_is_refused(self):
+        self.seed([self.blocking(quote="there is no such line in this file")])
+        p = run_wave("judge", "20")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("JUDGE-EVIDENCE", p.stdout)
+        self.assertIn("quote not found in the cited file", p.stdout)
+
+    def test_a_quote_for_a_file_the_head_does_not_have_is_refused(self):
+        self.seed([self.blocking(file="ghost.txt", line=3)])
+        p = run_wave("judge", "20")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("JUDGE-EVIDENCE", p.stdout)
+        self.assertIn("ghost.txt", p.stdout, "the refusal names the file the citation points to")
+        self.assertIn("quote not found in the cited file", p.stdout)
+
+    def test_whitespace_runs_are_normalized_not_the_case_or_the_words(self):
+        # the whitelist, pinned: whitespace — runs of it, any kind, at the ends too — is normalized;
+        # case, punctuation and the words are compared exactly. f.txt is "one\ntwo\n" at the verdict's head.
+        for good in ("one", "  one  ", "one\t", "one\ntwo", "one two", "one\ntwo\n"):
+            with self.subTest(quote=good):
+                self.seed([self.blocking(file="f.txt", line=1, quote=good)], verdict="fail")
+                p = run_wave("judge", "20")
+                self.assertIn("JUDGE-FAIL", p.stdout, p.stdout + p.stderr)
+                self.assertNotIn("JUDGE-EVIDENCE", p.stdout)
+        for bad in ("ONE", "One", "one!", "one two three", "tw o"):
+            with self.subTest(quote=bad):
+                self.seed([self.blocking(file="f.txt", line=1, quote=bad)], verdict="fail")
+                p = run_wave("judge", "20")
+                self.assertIn("JUDGE-EVIDENCE", p.stdout, p.stdout + p.stderr)
+                self.assertIn("quote not found in the cited file", p.stdout)
+
+    def test_merge_refuses_an_invented_quote(self):
+        # ADR (a): the grounding is judged at the moment that refuses the merge, so the merge path
+        # re-derives it — an invented quote never reaches a squash
+        self.seed([self.blocking(quote="there is no such line in this file")])
+        before = len(gh_calls())
+        p = run_wave("merge", "20", "--yes")
+        merges = [c for c in gh_calls()[before:] if c[:2] == ["pr", "merge"]]
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("JUDGE-EVIDENCE", p.stdout + p.stderr)
+        self.assertEqual(merges, [], "nothing merged")
 
 
 if __name__ == "__main__":
