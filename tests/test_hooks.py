@@ -317,7 +317,7 @@ class Install(unittest.TestCase):
 
     def test_install_writes_the_four_hooks_and_keeps_what_is_there(self):
         write_settings(FOREIGN)
-        p = run_wave("hooks", "install")
+        p = run_wave("hooks", "install", "--shared", home=EMPTY_HOME)
         self.assertEqual(p.returncode, 0, p.stderr)
         data = json.loads(SETTINGS.read_text())
         self.assertEqual(data["model"], "opus")
@@ -328,22 +328,22 @@ class Install(unittest.TestCase):
         self.assertEqual(json.loads((SETTINGS.parent / backups()[0]).read_text()), FOREIGN)
 
     def test_install_on_a_clean_project_creates_the_file_without_a_backup(self):
-        p = run_wave("hooks", "install")
+        p = run_wave("hooks", "install", home=EMPTY_HOME)
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(len(guard_commands(json.loads(SETTINGS.read_text()))), 5)
+        self.assertEqual(len(guard_commands(json.loads(LOCAL.read_text()))), 5)
         self.assertEqual(backups(), [], "nothing to back up when there was no settings file")
 
     def test_install_is_idempotent(self):
-        self.assertEqual(run_wave("hooks", "install").returncode, 0)
-        again = run_wave("hooks", "install")
+        self.assertEqual(run_wave("hooks", "install", home=EMPTY_HOME).returncode, 0)
+        again = run_wave("hooks", "install", home=EMPTY_HOME)
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertIn("already installed", again.stdout)
-        self.assertEqual(len(guard_commands(json.loads(SETTINGS.read_text()))), 5, "no duplicates")
+        self.assertEqual(len(guard_commands(json.loads(LOCAL.read_text()))), 5, "no duplicates")
         self.assertEqual(backups(), [], "a no-op run backs nothing up")
 
     def test_dry_run_prints_the_diff_and_writes_nothing(self):
         write_settings(FOREIGN)
-        p = run_wave("hooks", "install", "--dry-run")
+        p = run_wave("hooks", "install", "--dry-run", home=EMPTY_HOME)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("+++ ", p.stdout)
         self.assertIn("nothing written", p.stdout)
@@ -353,14 +353,14 @@ class Install(unittest.TestCase):
     def test_install_refuses_a_settings_file_it_cannot_parse(self):
         SETTINGS.parent.mkdir(parents=True, exist_ok=True)
         SETTINGS.write_text("{not json")
-        p = run_wave("hooks", "install")
+        p = run_wave("hooks", "install", "--shared", home=EMPTY_HOME)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("does not parse", p.stdout + p.stderr)
         self.assertEqual(SETTINGS.read_text(), "{not json", "never overwrites a file it cannot read")
 
     def test_install_refuses_a_settings_file_of_the_wrong_shape(self):
         write_settings({"hooks": ["not", "a", "map"]})
-        p = run_wave("hooks", "install")
+        p = run_wave("hooks", "install", "--shared", home=EMPTY_HOME)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("hooks", p.stdout + p.stderr)
         self.assertNotIn("Traceback", p.stderr)
@@ -368,17 +368,17 @@ class Install(unittest.TestCase):
     def test_status_reports_a_file_it_cannot_parse_instead_of_refusing(self):
         SETTINGS.parent.mkdir(parents=True, exist_ok=True)
         SETTINGS.write_text("{not json")
-        p = run_wave("hooks", "status")
+        p = run_wave("hooks", "status", home=EMPTY_HOME)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("does not parse", p.stdout)
         self.assertEqual(p.stdout.count("missing"), 5, p.stdout)
 
     def test_status_tells_active_from_missing(self):
-        p = run_wave("hooks", "status")
+        p = run_wave("hooks", "status", home=EMPTY_HOME)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stdout.count("missing"), 5, p.stdout)
-        self.assertEqual(run_wave("hooks", "install").returncode, 0)
-        p = run_wave("hooks", "status")
+        self.assertEqual(run_wave("hooks", "install", home=EMPTY_HOME).returncode, 0)
+        p = run_wave("hooks", "status", home=EMPTY_HOME)
         self.assertEqual(p.stdout.count("active"), 5, p.stdout)
         self.assertNotIn("missing", p.stdout)
 
@@ -387,22 +387,23 @@ class Install(unittest.TestCase):
         repo = wave.Repo.get("o/r")
         with unittest.mock.patch.object(wave, "HOOKS_SCRIPT", TMP / "gone-35" / "guards.py"):
             with contextlib.redirect_stdout(io.StringIO()) as out:
-                wave.cmd_hooks(repo, types.SimpleNamespace(action="install", dry_run=False, check=False))
-                wave.cmd_hooks(repo, types.SimpleNamespace(action="status", dry_run=False, check=False))
+                wave.cmd_hooks(repo, types.SimpleNamespace(action="install", dry_run=False, check=False, shared=False))
+                wave.cmd_hooks(repo, types.SimpleNamespace(action="status", dry_run=False, check=False, shared=False))
         self.assertIn("missing target", out.getvalue())
         self.assertIn("attribution", line(out.getvalue(), "missing target"))
 
     def test_doctor_carries_one_line(self):
-        p = run_wave("doctor",)
+        p = run_wave("doctor", home=EMPTY_HOME)
         warn = line(p.stdout, "guard hooks installed")
         self.assertTrue(warn.startswith("  ! "), warn)
         self.assertIn("0/5", warn)
         self.assertIn("`wave hooks install`", warn)
-        self.assertEqual(run_wave("hooks", "install").returncode, 0)
-        p = run_wave("doctor",)
+        self.assertEqual(run_wave("hooks", "install", home=EMPTY_HOME).returncode, 0)
+        p = run_wave("doctor", home=EMPTY_HOME)
         ok = line(p.stdout, "guard hooks installed")
         self.assertTrue(ok.startswith("  ✓ "), ok)
         self.assertIn("5/5", ok)
+        self.assertIn(".claude/settings.local.json", ok)
 
 
 STALE = "/gone-76/plugins/cache/setwave/setwave/0.7.0/hooks/guards.py"
@@ -436,7 +437,7 @@ class TargetDrift(unittest.TestCase):
 
     def test_status_reports_missing_target_with_the_recorded_path(self):
         write_settings(settings_with(lambda n: f"python3 {STALE} {n}"))
-        p = run_wave("hooks", "status")
+        p = run_wave("hooks", "status", home=EMPTY_HOME)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stdout.count("missing target"), 5, p.stdout)
         self.assertIn(STALE, line(p.stdout, "attribution"))
@@ -444,7 +445,7 @@ class TargetDrift(unittest.TestCase):
 
     def test_doctor_warns_on_a_hook_whose_target_is_gone(self):
         write_settings(settings_with(lambda n: f"python3 {STALE} {n}"))
-        warn = line(run_wave("doctor",).stdout, "guard hooks installed")
+        warn = line(run_wave("doctor", home=EMPTY_HOME).stdout, "guard hooks installed")
         self.assertTrue(warn.startswith("  ! "), warn)
         self.assertIn("missing target", warn)
         self.assertIn("0/5", warn)
@@ -455,7 +456,7 @@ class TargetDrift(unittest.TestCase):
             {"matcher": "Bash", "hooks": [{"type": "command", "command": f"python3 {STALE} attribution"},
                                           {"type": "command", "command": f"python3 {GUARDS} forbidden-git"}]}]}})
         before = SETTINGS.read_text()
-        p = run_wave("hooks", "install", "--check")
+        p = run_wave("hooks", "install", "--check", "--shared", home=EMPTY_HOME)
         self.assertEqual(p.returncode, 1, "a recorded target is gone: the exit code says so")
         self.assertIn(STALE, line(p.stdout, "attribution"))
         self.assertIn("MISSING", line(p.stdout, "attribution"))
@@ -466,14 +467,14 @@ class TargetDrift(unittest.TestCase):
         self.assertEqual(backups(), [])
 
     def test_check_passes_when_every_target_is_there(self):
-        self.assertEqual(run_wave("hooks", "install").returncode, 0)
-        p = run_wave("hooks", "install", "--check")
+        self.assertEqual(run_wave("hooks", "install", "--shared", home=EMPTY_HOME).returncode, 0)
+        p = run_wave("hooks", "install", "--check", "--shared", home=EMPTY_HOME)
         self.assertEqual(p.returncode, 0, p.stdout)
         self.assertNotIn("MISSING", p.stdout)
 
     def test_install_replaces_an_entry_whose_target_is_gone(self):
         write_settings({"model": "opus", **settings_with(lambda n: f"python3 {STALE} {n}")})
-        p = run_wave("hooks", "install")
+        p = run_wave("hooks", "install", "--shared", home=EMPTY_HOME)
         self.assertEqual(p.returncode, 0, p.stderr)
         data = json.loads(SETTINGS.read_text())
         self.assertEqual(data["model"], "opus")
@@ -483,9 +484,9 @@ class TargetDrift(unittest.TestCase):
     def test_the_project_relative_entry_is_active_when_it_resolves_to_the_projects_guards(self):
         self.project_guards()
         write_settings(settings_with(lambda n: RELATIVE + n))
-        p = run_wave("hooks", "status")
+        p = run_wave("hooks", "status", home=EMPTY_HOME)
         self.assertEqual(p.stdout.count("active"), 5, p.stdout)
-        ok = line(run_wave("doctor",).stdout, "guard hooks installed")
+        ok = line(run_wave("doctor", home=EMPTY_HOME).stdout, "guard hooks installed")
         self.assertTrue(ok.startswith("  ✓ "), ok)
         self.assertIn("5/5", ok)
 
@@ -493,14 +494,15 @@ class TargetDrift(unittest.TestCase):
         self.project_guards()
         write_settings(settings_with(lambda n: RELATIVE + n))
         before = SETTINGS.read_text()
-        p = run_wave("hooks", "install")
+        p = run_wave("hooks", "install", home=EMPTY_HOME)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("already installed", p.stdout)
         self.assertEqual(SETTINGS.read_text(), before)
+        self.assertFalse(LOCAL.exists(), "nothing to write: the guards already run from settings.json")
 
     def test_the_project_relative_entry_without_the_projects_guards_is_a_missing_target(self):
         write_settings(settings_with(lambda n: RELATIVE + n))
-        p = run_wave("hooks", "status")
+        p = run_wave("hooks", "status", home=EMPTY_HOME)
         self.assertEqual(p.stdout.count("missing target"), 5, p.stdout)
         self.assertIn("$CLAUDE_PROJECT_DIR/hooks/guards.py", line(p.stdout, "attribution"))
 
@@ -525,8 +527,8 @@ class Untrusted(unittest.TestCase):
 
     def test_status_and_doctor_never_run_a_path_read_from_settings(self):
         write_settings(settings_with(lambda n: f"python3 {self.sentinel} {n}"))
-        status = run_wave("hooks", "status")
-        doctor = run_wave("doctor",)
+        status = run_wave("hooks", "status", home=EMPTY_HOME)
+        doctor = run_wave("doctor", home=EMPTY_HOME)
         self.assertFalse(self.mark.exists(), "the sentinel ran: a diagnostic executed repo-supplied code")
         self.assertEqual(status.stdout.count("untrusted"), 5, status.stdout)
         self.assertNotIn("active", status.stdout)
@@ -538,12 +540,13 @@ class Untrusted(unittest.TestCase):
         PROJECT_GUARDS.parent.mkdir(exist_ok=True)
         PROJECT_GUARDS.write_text(self.sentinel.read_text())
         write_settings(settings_with(lambda n: RELATIVE + n))
-        out = {args: run_wave(*args) for args in (("hooks", "status"), ("doctor",), ("hooks", "install", "--check"), ("hooks", "install", "--dry-run"))}
+        out = {args: run_wave(*args, home=EMPTY_HOME) for args in
+               (("hooks", "status"), ("doctor",), ("hooks", "install", "--check", "--shared"), ("hooks", "install", "--dry-run"))}
         self.assertFalse(self.mark.exists(), "the sentinel ran")
         self.assertEqual(out[("hooks", "status")].stdout.count("untrusted"), 5, out[("hooks", "status")].stdout)
         self.assertNotIn("active", out[("hooks", "status")].stdout)
         self.assertIn("untrusted", line(out[("doctor",)].stdout, "guard hooks installed"))
-        self.assertEqual(out[("hooks", "install", "--check")].returncode, 1)
+        self.assertEqual(out[("hooks", "install", "--check", "--shared")].returncode, 1)
 
     @unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "chmod 000 does not block reads here")
     def test_a_guards_py_that_cannot_be_read_is_untrusted_not_a_crash(self):
@@ -552,15 +555,15 @@ class Untrusted(unittest.TestCase):
         PROJECT_GUARDS.chmod(0)
         self.addCleanup(PROJECT_GUARDS.chmod, 0o644)
         write_settings(settings_with(lambda n: RELATIVE + n))
-        for args in (("hooks", "status"), ("doctor",), ("hooks", "install", "--check")):
-            p = run_wave(*args)
+        for args in (("hooks", "status"), ("doctor",), ("hooks", "install", "--check", "--shared")):
+            p = run_wave(*args, home=EMPTY_HOME)
             self.assertNotIn("Traceback", p.stderr, p.stderr)
             self.assertIn("untrusted", p.stdout, args)
 
     def test_check_names_a_settings_file_it_cannot_parse_and_fails(self):
         SETTINGS.parent.mkdir(parents=True, exist_ok=True)
         SETTINGS.write_text("{not json")
-        p = run_wave("hooks", "install", "--check")
+        p = run_wave("hooks", "install", "--check", "--shared", home=EMPTY_HOME)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("does not parse", p.stdout + p.stderr)
         self.assertNotIn("Traceback", p.stderr)
@@ -569,18 +572,18 @@ class Untrusted(unittest.TestCase):
         PROJECT_GUARDS.parent.mkdir(exist_ok=True)
         PROJECT_GUARDS.write_text(GUARDS.read_text() + "\n# not the plugin's\n")
         write_settings(settings_with(lambda n: RELATIVE + n))
-        p = run_wave("hooks", "status")
+        p = run_wave("hooks", "status", home=EMPTY_HOME)
         self.assertEqual(p.stdout.count("untrusted"), 5, p.stdout)
         self.assertNotIn("active", p.stdout)
-        self.assertIn("untrusted", line(run_wave("doctor",).stdout, "guard hooks installed"))
+        self.assertIn("untrusted", line(run_wave("doctor", home=EMPTY_HOME).stdout, "guard hooks installed"))
 
     def test_install_adds_the_plugins_entry_beside_an_untrusted_one(self):
         PROJECT_GUARDS.parent.mkdir(exist_ok=True)
         PROJECT_GUARDS.write_text(GUARDS.read_text() + "\n# not the plugin's\n")
         write_settings(settings_with(lambda n: RELATIVE + n))
-        self.assertEqual(run_wave("hooks", "install").returncode, 0)
+        self.assertEqual(run_wave("hooks", "install", "--shared", home=EMPTY_HOME).returncode, 0)
         self.assertEqual(len(guard_commands(json.loads(SETTINGS.read_text()))), 5, "the plugin's own, one per guard")
-        self.assertEqual(run_wave("hooks", "status").stdout.count("active"), 5)
+        self.assertEqual(run_wave("hooks", "status", home=EMPTY_HOME).stdout.count("active"), 5)
 
 
 class GuaranteesTable(unittest.TestCase):
@@ -644,8 +647,13 @@ class FixtureRepo114(unittest.TestCase):
     .claude/settings.json (the Lucidmate shape of the incident) and its own registry, bare remote and
     HOME, so nothing outside TMP is read and nothing shared is dirtied."""
 
+    _home_n = 0
+
     def home114(self) -> Path:
-        h = TMP / "home-114"
+        """A fresh HOME per call: these tests write settings into ~/.claude, and a shared home would leak
+        between tests (EMPTY_HOME, used by the clone-based tests, must stay empty)."""
+        FixtureRepo114._home_n += 1
+        h = TMP / f"home-114-{FixtureRepo114._home_n}"
         (h / ".claude").mkdir(parents=True, exist_ok=True)
         return h
 
@@ -663,12 +671,12 @@ class FixtureRepo114(unittest.TestCase):
         if settings is not None:
             (repo / ".claude").mkdir(exist_ok=True)
             (repo / ".claude" / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
-        if gitignore is not None:
+        if gitignore is not None and commit_gitignore:
             (repo / ".gitignore").write_text(gitignore)
-            if commit_gitignore:
-                git("add", ".gitignore", cwd=repo)
         git("add", ".", cwd=repo)
         git("commit", "-q", "-m", "base", cwd=repo)
+        if gitignore is not None and not commit_gitignore:
+            (repo / ".gitignore").write_text(gitignore)  # written after the commit: untracked, as the test needs
         cfg = base / "config"
         cfg.mkdir(exist_ok=True)
         (cfg / "repos.json").write_text(json.dumps(
@@ -738,7 +746,7 @@ class FixtureRepo114(unittest.TestCase):
         p = self.run_hook(["hooks", "install"], repo, cfg, home=self.home114())
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual((repo / ".gitignore").read_text(), gi, "a tracked .gitignore is never edited by install")
-        self.assertIn("not in .gitignore", p.stdout, "install says plainly the file is not in .gitignore")
+        self.assertIn("NOT in .gitignore", p.stdout, "install says plainly the file is not in .gitignore")
         self.assertTrue(self.exclude_line(repo), "the ignore line lands in .git/info/exclude instead")
         self.assertEqual(self.porcelain(repo), "", "the local settings stay invisible to git:\n" + self.porcelain(repo))
 
