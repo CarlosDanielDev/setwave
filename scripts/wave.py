@@ -4618,24 +4618,38 @@ def cmd_doctor(default: Repo | None, a) -> None:
             except SystemExit as e:  # a named provider that cannot run: the ✗ names it (PROVIDER-*), `wave providers` shows all
                 checks.append((f"provider for `{role}` is installed", False, str(e), True))
         checks.append(("protected paths declared", bool(r.protected), ", ".join(r.protected) or "none: verify cannot guard anything — `repos add . --protected <paths>`", False))
-        hdata, hwhy = load_settings(r.root / ".claude" / "settings.json")
-        hstate = guard_health(guard_entries(hdata, r.root) if hdata is not None else {}, r.root)
-        hbroken = sorted(n for n, (st, _) in hstate.items() if st == "broken")
-        hgone = sorted(n for n, (st, _) in hstate.items() if st == "missing target")
-        hmissing = sorted(n for n, (st, _) in hstate.items() if st == "missing")
-        hunsafe = sorted(n for n, (st, _) in hstate.items() if st == "untrusted")
-        hsum = f"{sum(st == 'active' for st, _ in hstate.values())}/{len(GUARD_HOOKS)} active"
-        if hwhy:
-            hsum += f", settings.json {hwhy}"
+        hstate, hwhys = guard_scan(r.root)
+
+        def hbucket(st_wanted: str) -> list[str]:  # winner entries and notes alike: a lookalike or a dead
+            out = []                                # entry in one file is named even when the guard runs elsewhere (#114)
+            for n, (st, d, _files, notes) in hstate.items():
+                hits = [f"{nd} [{nst}]" for nst, nd, _ in notes if nst == st_wanted]
+                if st == st_wanted:
+                    hits.append(f"{d} [{st_wanted}]" if d else st_wanted)
+                if hits:
+                    out.append(f"{n} -> {'; '.join(hits)}")
+            return sorted(out)
+
+        hbroken = sorted(n for n, (st, _, _, notes) in hstate.items()
+                         if st == "broken" or any(nst == "broken" for nst, _, _ in notes))
+        hgone = hbucket("missing target")
+        hunsafe = hbucket("untrusted")
+        hmissing = sorted(n for n, (st, _, _, _) in hstate.items() if st == "missing")
+        hactive_files = sorted({f for st, _, fs, _n in hstate.values() if st == "active" for f in fs})
+        hsum = f"{sum(st == 'active' for st, _, _, _n in hstate.values())}/{len(GUARD_HOOKS)} active"
+        if hactive_files:
+            hsum += f" ({', '.join(hactive_files)})"
+        if hwhys:
+            hsum += f", {', '.join(hwhys)}"
         if hmissing:
             hsum += f", missing: {', '.join(hmissing)} — `wave hooks install`"
         if hgone:
-            hsum += f", missing target: {'; '.join(f'{n} -> {hstate[n][1]}' for n in hgone)} — the plugin moved, `wave hooks install`"
+            hsum += f", missing target: {'; '.join(hgone)} — the plugin moved, `wave hooks install`"
         if hunsafe:
-            hsum += f", untrusted (not the plugin's guards.py, not run): {'; '.join(f'{n} -> {hstate[n][1]}' for n in hunsafe)} — `wave hooks install`"
+            hsum += f", untrusted (not the plugin's guards.py, not run): {'; '.join(hunsafe)} — `wave hooks install`"
         if hbroken:
             hsum += f", broken: {', '.join(hbroken)}"
-        checks.append(("guard hooks installed", not (hwhy or hmissing or hgone or hunsafe or hbroken), hsum, False))
+        checks.append(("guard hooks installed", not (hwhys or hmissing or hgone or hunsafe or hbroken), hsum, False))
         alive, dead, stale, exhausted, unknown, unsaved = [], [], [], [], [], []
         for wt, branch, n in issue_worktrees(r):
             rec = worktree_state(r, wt, branch, n)
@@ -4744,6 +4758,95 @@ def load_settings(path: Path) -> tuple[dict | None, str | None]:
     return (data, None) if isinstance(data, dict) else (None, "is not a JSON object")
 
 
+def guard_sources(root: Path) -> list[tuple[Path, str]]:
+    """The settings files guard hooks may live in — the repo's shared and local file, then the user's home
+    config (#114). status/doctor read all three and say which file each guard is in; install writes the
+    local one by default: per-user, outside git, never an absolute path in a versioned file."""
+    return [(root / ".claude" / "settings.json", ".claude/settings.json"),
+            (root / ".claude" / "settings.local.json", ".claude/settings.local.json"),
+            (Path.home() / ".claude" / "settings.json", "~/.claude/settings.json")]
+
+
+GUARD_STATE_RANK = ["active", "broken", "untrusted", "missing target", "missing"]
+
+
+def guard_scan(root: Path) -> tuple[dict[str, tuple[str, str, list[str], list[tuple[str, str, str]]]], list[str]]:
+    """Per guard across every file in guard_sources: (state, detail, files, notes) — the best state wins, so a
+    guard running from any file reads active and `files` names where its running entries live; `notes` carry
+    every non-missing entry that lost the ranking (`detail (file)` + state), so a lookalike or a dead entry in
+    one file is named even when the guard also runs from another (#114). Second item: the files that exist but
+    cannot be read, as `<label> <why>`."""
+    found: dict[str, list[tuple[str, str, str]]] = {name: [] for name, _, _ in GUARD_HOOKS}
+    whys: list[str] = []
+    for path, label in guard_sources(root):
+        data, why = load_settings(path)
+        if why:
+            whys.append(f"{label} {why}")
+        for name, (st, detail) in guard_health(guard_entries(data, root) if data is not None else {}, root).items():
+            if st != "missing":
+                found[name].append((st, f"{detail} ({label})" if detail else "", label))
+    out: dict[str, tuple[str, str, list[str], list[tuple[str, str, str]]]] = {}
+    for name, items in found.items():
+        if not items:
+            out[name] = ("missing", "", [], [])
+            continue
+        win = min(GUARD_STATE_RANK.index(st) for st, _, _ in items)
+        st = GUARD_STATE_RANK[win]
+        out[name] = (st,
+                     "; ".join(d for s, d, _ in items if s == st and d),
+                     [lb for s, _, lb in items if s == st],
+                     [(s, d, lb) for s, d, lb in items if s != st])
+    return out, whys
+
+
+def trusted_files(root: Path, skip: Path) -> dict[str, list[str]]:
+    """Per guard, the settings files other than `skip` whose entry for it is trusted (#114): what install
+    must not duplicate, and what `install --check` reports instead of a target it would write."""
+    out: dict[str, list[str]] = {}
+    for path, label in guard_sources(root):
+        if path == skip:
+            continue
+        data, _ = load_settings(path)
+        if data is None:
+            continue
+        for name, es in guard_entries(data, root).items():
+            if any(entry_verdict(root, e[2], e[3]) == "trusted" for e in es):
+                out.setdefault(name, []).append(label)
+    return out
+
+
+def ensure_local_ignored(root: Path, rel: str, apply: bool = True) -> str:
+    """Keep the local settings out of git without ever dirtying the checkout (#114). The ignore line goes
+    into .gitignore when that cannot mark the checkout dirty (already there, or an untracked file being
+    drafted); a tracked .gitignore — and a repo with none — never get a write: the line lands in
+    .git/info/exclude and the note says plainly the file is not in .gitignore."""
+    gi = root / ".gitignore"
+    if gi.is_file() and rel in gi.read_text().splitlines():
+        return f"ignored: {rel} is already in .gitignore"
+    tracked = gi.is_file() and sh_ok(["git", "ls-files", "--error-unmatch", ".gitignore"], cwd=root)[0]
+    if tracked:
+        why = ".gitignore is tracked — editing it would dirty the checkout"
+    elif gi.is_file():
+        if apply:
+            text = gi.read_text()
+            gi.write_text(text + ("" if text.endswith("\n") else "\n") + f"{rel}\n")
+        return f"ignored: added {rel} to .gitignore (the file is untracked — commit it or the checkout keeps showing it)"
+    else:
+        why = "there is no .gitignore"
+    gd = root / ".git"
+    if sh_ok(["git", "rev-parse", "--git-dir"], cwd=root)[0]:
+        out = run(["git", "rev-parse", "--git-dir"], cwd=root)[1].strip()
+        gd = Path(out) if Path(out).is_absolute() else root / out
+    if apply:
+        (gd / "info").mkdir(parents=True, exist_ok=True)
+        exc = gd / "info" / "exclude"
+        lines = exc.read_text().splitlines() if exc.is_file() else []
+        if rel not in lines:
+            exc.write_text("".join(l + "\n" for l in lines) + f"{rel}\n")
+    return (f"! {rel} is NOT in .gitignore ({why}); ignored via {gd / 'info' / 'exclude'} — the checkout stays "
+            f"clean; add `{rel}` to a committed .gitignore if you want it shared")
+
+
 def guard_entries(data: dict, root: Path) -> dict[str, list[tuple[str, str, Path, bool]]]:
     """Per guard, the settings entries that run it: (command, path as written, path resolved, project-relative).
     Reading is all this does: the file is the repo's, so nothing it names is run, and no env var is expanded —
@@ -4809,33 +4912,48 @@ def ping_guard(command: str) -> str | None:
 
 
 def cmd_hooks(default: Repo | None, a) -> None:
-    """Register the guards in the project's .claude/settings.json: idempotent, backed up, --dry-run to look first."""
+    """Register the guard hooks: install writes the repo's .claude/settings.local.json by default — per-user,
+    outside git, so no tracked file is touched and no absolute path can leak into one (#114); --shared writes
+    .claude/settings.json instead. Idempotent across every file the guards may already run from, backed up,
+    --dry-run to look first; status reads settings.json, settings.local.json and ~/.claude/settings.json and
+    says which file each guard is in."""
     if default is None:
         raise SystemExit("run inside a repo checkout, or pass --repo")
-    path = default.root / ".claude" / "settings.json"
+    path = default.root / ".claude" / ("settings.json" if a.shared else "settings.local.json")
     data, why = load_settings(path)
     if a.action == "status":
-        print(f"guard hooks of {default.slug} — {path}" + (f" ({why})" if why else ""))
-        state = guard_health(guard_entries(data, default.root) if data is not None else {}, default.root)
+        scanned = []
+        for p, label in guard_sources(default.root):
+            _, w = load_settings(p)
+            scanned.append(label + (f" ({w})" if w else ""))
+        print(f"guard hooks of {default.slug} — {', '.join(scanned)}")
+        state, _ = guard_scan(default.root)
         for name, matcher, what in GUARD_HOOKS:
-            st, detail = state[name]
+            st, detail, files, notes = state[name]
             if st == "missing":
                 print(f"  {name:<18} missing  ({what}) — `wave hooks install`")
             elif st == "untrusted":
                 print(f"  {name:<18} untrusted  {detail} — not the plugin's guards.py (or not byte-identical), never run here; `wave hooks install` adds the plugin's")
             elif st == "missing target":
                 print(f"  {name:<18} missing target  {detail} — the plugin moved or updated; `wave hooks install` points it at the current one")
+            elif st == "broken":
+                print(f"  {name:<18} broken   ping failed: {detail} — check the plugin checkout")
             else:
-                print(f"  {name:<18} {'active' if st == 'active' else f'broken   ping failed: {detail} — check the plugin checkout'}")
+                extra = " — also: " + "; ".join(f"{d or lb} [{nst}]" for nst, d, lb in notes) if notes else ""
+                print(f"  {name:<18} active  {', '.join(files)}{extra}")
         return
     if a.check:
         if data is None:
             raise SystemExit(f"hooks --check refused: {path} {why} — fix it by hand")
         entries = guard_entries(data or {}, default.root)
+        elsewhere = trusted_files(default.root, path)
         gone = 0
         for name, _, _ in GUARD_HOOKS:
-            for _, written, path, rel in entries.get(name) or [(None, f"{HOOKS_SCRIPT}", HOOKS_SCRIPT, False)]:
-                v = entry_verdict(default.root, path, rel)
+            if not entries.get(name) and elsewhere.get(name):
+                print(f"  {name:<18} installed in {', '.join(elsewhere[name])}  exists")
+                continue
+            for _, written, p, rel in entries.get(name) or [(None, f"{HOOKS_SCRIPT}", HOOKS_SCRIPT, False)]:
+                v = entry_verdict(default.root, p, rel)
                 gone += v != "trusted"
                 tag = "" if name in entries else "not installed, `wave hooks install` would write "
                 print(f"  {name:<18} {tag}{written}  {'MISSING' if v == 'gone' else 'exists' if v == 'trusted' else 'exists, untrusted'}")
@@ -4845,8 +4963,10 @@ def cmd_hooks(default: Repo | None, a) -> None:
     if not isinstance(data.get("hooks", {}), dict) or not isinstance(data.get("hooks", {}).get("PreToolUse", []), list):
         raise SystemExit(f"hooks refused: {path} has a `hooks` value install cannot extend safely — fix it by hand")
     entries = guard_entries(data, default.root)
+    elsewhere = trusted_files(default.root, path)
     todo = [(name, matcher) for name, matcher, _ in GUARD_HOOKS
-            if not any(entry_verdict(default.root, e[2], e[3]) == "trusted" for e in entries.get(name, []))]
+            if not any(entry_verdict(default.root, e[2], e[3]) == "trusted" for e in entries.get(name, []))
+            and name not in elsewhere]
     dead = {e[0] for name, _ in todo for e in entries.get(name, []) if not e[2].is_file()}  # a re-install replaces the paths a plugin update orphaned
     for b in data.get("hooks", {}).get("PreToolUse", []):
         if isinstance(b, dict) and isinstance(b.get("hooks"), list) and any(isinstance(h, dict) and h.get("command") in dead for h in b["hooks"]):
@@ -4854,7 +4974,11 @@ def cmd_hooks(default: Repo | None, a) -> None:
     if dead:
         data["hooks"]["PreToolUse"] = [b for b in data["hooks"]["PreToolUse"] if not (isinstance(b, dict) and b.get("hooks") == [])]
     if not todo:
-        print(f"already installed: {len(GUARD_HOOKS)}/{len(GUARD_HOOKS)} guard hooks present in {path}")
+        where = sorted({lb for ls in elsewhere.values() for lb in ls}
+                       | ({str(path)} if any(entry_verdict(default.root, e[2], e[3]) == "trusted"
+                                             for es in entries.values() for e in es) else set()))
+        print(f"already installed: {len(GUARD_HOOKS)}/{len(GUARD_HOOKS)} guard hooks present in "
+              + (", ".join(where) if where else str(path)))
         return
     for name, matcher in todo:
         data.setdefault("hooks", {}).setdefault("PreToolUse", []).append(
@@ -4863,10 +4987,16 @@ def cmd_hooks(default: Repo | None, a) -> None:
     if a.dry_run:
         print("".join(difflib.unified_diff(path.read_text().splitlines(True) if path.exists() else [],
                                            new_text.splitlines(True), fromfile=str(path), tofile=f"{path} (hooks install)")))
+        if not a.shared:
+            print(ensure_local_ignored(default.root, ".claude/settings.local.json", apply=False))
         print(f"{len(todo)} hook(s) would be added: {', '.join(name for name, _ in todo)} — nothing written (--dry-run)")
         return
     backup = None
-    if path.exists():
+    if not a.shared and sh_ok(["git", "ls-files", "--error-unmatch", ".claude/settings.local.json"],
+                              cwd=default.root)[0]:
+        raise SystemExit("hooks refused: .claude/settings.local.json is tracked by git — untrack it, or pass "
+                         "--shared to write .claude/settings.json; install never dirties the checkout (#114)")
+    if a.shared and path.exists():  # the local file is untracked (a tracked one is refused above): nothing versioned to back up (#114)
         backup = path.with_name(f"{path.name}.bak-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}")
         while backup.exists():
             backup = path.with_name(f"{backup.name}-1")
@@ -4876,6 +5006,8 @@ def cmd_hooks(default: Repo | None, a) -> None:
     for name, matcher in todo:
         print(f"installed {name} (PreToolUse[{matcher}])")
     print(f"wrote {path}" + (f", backup: {backup}" if backup else ""))
+    if not a.shared:
+        print(ensure_local_ignored(default.root, ".claude/settings.local.json"))
     print("Seat progress without running a command: add the setwave segment to your statusLine — one paste, chained after your current statusline, never replacing it; the exact snippet and the removal note: statusline/README.md in the plugin.")
 
 
@@ -5350,7 +5482,8 @@ GUARANTEES = [
     ("no AI attribution in a commit or PR-body command (fail open: a broken guard exits 0)", "hooks/guards.py attribution <- settings PreToolUse[Bash]", "exit 2: attribution-guard: this command carries AI attribution (...) — drop the trailer", True),
     ("no forbidden git command through Bash — gc --prune, reflog expire, stash, reset --hard, clean -f, push --force, branch -D, rm -rf — each refusal naming the safe alternative (fail open: a broken guard exits 0)", "hooks/guards.py forbidden-git <- settings PreToolUse[Bash]", "exit 2: forbidden-git-guard: `git stash` is refused: commit the work to a branch instead", True),
     ("no secret file's contents are printed — the registry's repos.json, .env, credentials, auth.json; ls, stat and grep -c stay open (fail open: a broken guard exits 0)", "hooks/guards.py secret-read <- settings PreToolUse[Bash]", "exit 2: secret-read-guard: use `ls -la`, `stat` or `grep -c` instead", True),
-    ("a guard hook whose recorded guards.py is gone is named, never read as installed: status says `missing target` with the path, doctor warns, install replaces the dead entry; status/doctor run only the plugin's own guards.py, never a path read from settings; `$CLAUDE_PROJECT_DIR/hooks/guards.py` is active only when byte-identical to it, else `untrusted`", "guard_entries / guard_health <- cmd_hooks, cmd_doctor", "! guard hooks installed: 0/4 active, missing target: attribution -> /…/0.7.0/hooks/guards.py — the plugin moved, `wave hooks install`", True),
+    ("a guard hook whose recorded guards.py is gone is named, never read as installed: status says `missing target` with the path, doctor warns, install replaces the dead entry; status/doctor run only the plugin's own guards.py, never a path read from settings; `$CLAUDE_PROJECT_DIR/hooks/guards.py` is active only when byte-identical to it, else `untrusted`", "guard_entries / guard_health <- cmd_hooks, cmd_doctor", "! guard hooks installed: 0/5 active, missing target: attribution -> /…/0.7.0/hooks/guards.py — the plugin moved, `wave hooks install`", True),
+    ("the guards live where they cannot leak (#114): install writes .claude/settings.local.json by default — per-user, outside git, never an absolute path in a tracked file, the checkout's porcelain stays empty (the ignore line goes to .gitignore, or to .git/info/exclude with a plain note when a .gitignore edit would dirty the checkout); --shared writes .claude/settings.json; status and doctor read settings.json, settings.local.json and ~/.claude/settings.json and say which file each guard runs from", "guard_sources / guard_scan / trusted_files / ensure_local_ignored <- cmd_hooks, cmd_doctor", "! guard hooks installed: 0/5 active, missing: attribution … — `wave hooks install`; `hooks status` active  .claude/settings.local.json", True),
     ("no Agent dispatch whose prompt lacks the contract sections — where, task, gate, delivery, Done when; a fork is exempt (fail open: a broken guard exits 0)", "hooks/guards.py dispatch-contract <- settings PreToolUse[Task]", "exit 2: dispatch-contract-guard: it lacks the dispatch contract: the gate to run, ...", True),
     # the skill-lint (scripts/validate_skills.py): a skill whose frontmatter is broken silently stops being offered to the tooling
     ("no skill whose frontmatter is broken — name kebab matching its directory, a description of at least 40 chars, no dead template link", "ci.yml skill-lint <- validate_skills.py", "CI red: skills/<dir>/SKILL.md: name `X` differs from its directory ...", True),
@@ -5748,8 +5881,9 @@ def main(argv=None):
     x = s.add_parser("plan", help="create an epic's issues from <dir>/index.tsv + deps.tsv + <key>.md, wiring sub-issues and blocked_by"); x.add_argument("dir"); x.add_argument("--slug"); x.add_argument("--milestone"); x.add_argument("--dry-run", action="store_true"); x.add_argument("--force", action="store_true")
     x = s.add_parser("adopt", help="turn an existing milestone or label (or explicit refs) into an epic: attaches sub-issues, wires textual dependencies as blocked_by, comments what is missing"); x.add_argument("issues", nargs="*"); x.add_argument("--milestone"); x.add_argument("--label"); x.add_argument("--epic", help="an existing issue to designate as the epic; without it one is created titled after the milestone/label, with the `epic` label"); x.add_argument("--slug"); x.add_argument("--dry-run", action="store_true", help="print what would be wired and what could not be read; write nothing")
 
-    x = s.add_parser("hooks", help="guard hooks: install [--dry-run] writes them into the project's .claude/settings.json (idempotent, backed up); status: active | missing | missing target | untrusted | broken; install --check: each guard's target and whether it exists")
+    x = s.add_parser("hooks", help="guard hooks: install [--dry-run] writes them into the project's .claude/settings.local.json by default — per-user, outside git, no tracked file touched (#114); --shared writes .claude/settings.json instead; status: active | missing | missing target | untrusted | broken, and the file each guard runs from (settings.json, settings.local.json, ~/.claude/settings.json); install --check: each guard's target and whether it exists")
     x.add_argument("action", choices=["install", "status"]); x.add_argument("--dry-run", action="store_true")
+    x.add_argument("--shared", action="store_true", help="install into .claude/settings.json (the tracked, shared file) instead of the default .claude/settings.local.json")
     x.add_argument("--check", action="store_true", help="with install: list each guard's target and whether it exists, write nothing; exit 1 when one is missing")
     x = s.add_parser("providers", help="every agent CLI preset and custom provider: installed, version, the roles it resolves to and from where (config/auto)"); x.add_argument("--json", action="store_true")
     x = s.add_parser("spawn", help="run the implementer CLI headless in an issue's worktree on its dispatch prompt (exit code propagated); --judge <PR> runs the judge CLI and validates its verdict")
