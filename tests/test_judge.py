@@ -657,5 +657,111 @@ class Round(unittest.TestCase):
         self.assertIn(head_sha()[:7], p.stdout)
 
 
+class RoundDeadlock(unittest.TestCase):
+    """#145: a round verdict (`--since`) must stay validable. The judge that follows templates/judge-round.md
+    writes the DELTA's `patch_sha` into the verdict — and then no command accepted it: whole-mode `wave judge`
+    (and `verify`, `order`, `merge`, which re-run `judge_check` without `--since`) compared it against the WHOLE
+    patch (`JUDGE-PATCH-STALE`), and re-running `wave judge <PR> --since` treated the round verdict as a previous
+    one and re-cut `diff(head, head)` — an empty delta — over the certified one, destroying it. The verdict was
+    deadlocked: refused everywhere, its evidence gone. ADR (a): a round verdict is recognised by provenance —
+    its `patch_sha` matches the delta sidecar's anchor (`judge-<PR>.delta.patch.sha`) and the anchor's head is
+    the verdict's `head_sha` — never by a schema field, and a `--since` that would re-cut nothing refuses and
+    preserves the certified delta."""
+
+    def setUp(self):
+        HANDOFFS.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        for f in ("judge-20.json", "judge-20.patch", "judge-20.patch.sha",
+                  "judge-20.delta.patch", "judge-20.delta.patch.sha"):
+            (HANDOFFS / f).unlink(missing_ok=True)
+
+    def write_round_verdict(self) -> tuple[Path, str]:
+        """The judge's step: from the verdict on disk (stale, whole), write the round verdict with the delta's
+        patch_sha, exactly as templates/judge-round.md instructs — the delta's findings answer the previous ones."""
+        delta = HANDOFFS / "judge-20.delta.patch"
+        digest = hashlib.sha256(delta.read_bytes()).hexdigest()
+        body = json.loads(VERDICT.read_text())  # the stale whole verdict: its findings are what the round re-checks
+        body.update({"head_sha": head_sha(), "patch_sha": digest, "reality": "clean", "verdict": "pass", "findings": [],
+                     "previous": body["findings"],
+                     "recheck": [{"file": f["file"], "line": f["line"], "status": "fixed"} for f in body["findings"]]})
+        VERDICT.write_text(json.dumps(body))
+        return delta, digest
+
+    def round_fixture(self) -> tuple[Path, str]:
+        """The documented round up to the verdict: a whole verdict (one nit) -> push -> `--since` cut -> the
+        judge writes the round verdict with the delta's patch_sha, exactly as the round template instructs."""
+        judge_pass(20, "concerns", severity="nit")  # the whole round's verdict, at the head it judged
+        push_new_commit("g2.txt")
+        p = run_wave("judge", "20", "--since")  # the cut: the delta and its anchor, the round template on stdout
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)  # nothing judged this round yet
+        return self.write_round_verdict()
+
+    def test_whole_mode_validates_the_round_verdict_against_the_delta(self):
+        self.round_fixture()
+        p = run_wave("judge", "20")  # no --since: the way `verify`, `order` and `merge` re-check it too
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("JUDGE-PATCH-STALE", p.stdout, "the verdict certifies the delta, not the whole patch")
+        self.assertIn("verdict pass", p.stdout)
+
+    def test_since_at_the_certified_head_refuses_and_preserves_the_delta(self):
+        delta, _ = self.round_fixture()
+        before, anchor_before = delta.read_bytes(), (HANDOFFS / "judge-20.delta.patch.sha").read_bytes()
+        p = run_wave("judge", "20", "--since")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("o veredito no disco já certifica este head", p.stdout)
+        self.assertIn("sem `--since` para validar", p.stdout, "the refusal names the command that does validate")
+        self.assertNotIn("JUDGE-PATCH-STALE", p.stdout)
+        self.assertEqual(delta.read_bytes(), before, "the certified delta survives the refused re-cut, byte-identical")
+        self.assertEqual((HANDOFFS / "judge-20.delta.patch.sha").read_bytes(), anchor_before)
+
+    def test_the_documented_sequence_never_deadlocks(self):
+        judge_pass(20, "concerns", severity="nit")
+        p = run_wave("judge", "20")  # cut -> judge writes -> re-run: the whole verdict validates
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        push_new_commit("g2.txt")  # the verdict goes stale; the round re-judges the delta
+        p = run_wave("judge", "20", "--since")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.write_round_verdict()  # the judge writes the round verdict from the stale whole one
+        p = run_wave("judge", "20")  # re-run: the round verdict validates too — no deadlock
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("JUDGE-PATCH-STALE", p.stdout)
+        plan_file = TMP / "plan-judge-round.json"
+        p = run_wave("order", "20", "--plan", str(plan_file))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIsNone(json.loads(plan_file.read_text())["repos"]["o/r"]["judges"]["20"]["flag"],
+                          "every command that re-runs judge_check accepts the round verdict")
+        p = run_wave("judge", "20", "--since")  # nothing left to cut: refuse, keep the certified delta
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("o veredito no disco já certifica este head", p.stdout)
+        self.assertTrue((HANDOFFS / "judge-20.delta.patch").read_bytes(),
+                        "the certified delta is not overwritten by an empty one")
+
+    def test_a_verdict_whose_patch_sha_matches_neither_side_is_still_refused(self):
+        self.round_fixture()
+        body = json.loads(VERDICT.read_text())
+        body["patch_sha"] = "0" * 64
+        VERDICT.write_text(json.dumps(body))
+        p = run_wave("judge", "20")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("JUDGE-PATCH-STALE", p.stdout, "provenance never whitewashes a patch_sha that matches nothing")
+
+    def test_a_whole_verdict_still_validates_when_a_round_verdict_exists_next_to_it(self):
+        self.round_fixture()
+        run_wave("judge", "20")  # the whole cut now exists too; the round verdict still validates against the delta
+        body = json.loads(VERDICT.read_text())
+        body["patch_sha"] = hashlib.sha256((HANDOFFS / "judge-20.patch").read_bytes()).hexdigest()
+        del body["previous"], body["recheck"]  # a whole verdict, certified against the whole patch
+        VERDICT.write_text(json.dumps(body))
+        p = run_wave("judge", "20")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("JUDGE-PATCH-STALE", p.stdout)
+
+    def test_the_round_template_still_hands_the_judge_the_delta_sha(self):
+        text = (WAVE.parent.parent / "templates" / "judge-round.md").read_text()
+        self.assertIn('"patch_sha": "{{PATCH_SHA}}"', text, "the judge's contract is unchanged: it copies the delta's sha256")
+        self.assertIn("Copy it verbatim into the verdict's `patch_sha`", text)
+
+
 if __name__ == "__main__":
     unittest.main()
