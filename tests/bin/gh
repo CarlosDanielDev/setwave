@@ -28,13 +28,43 @@ reason goes to stderr) / prints two lines on stdout / prints nothing on stdout (
 With FAKE_GH_NO_DEPS=1, the blocked_by and parent api routes answer 404 like an API without
 those endpoints (issue #167): without it they answer [] / null for an issue that has no
 blockers / no parent, fixture or not — GitHub itself does.
+With FAKE_GH_STATE=<file>, created issues are remembered there and read back (issue #164): `issue
+create` assigns the next number from FAKE_GH_CREATE and records title/body/labels, `api
+.../issues/N` answers the record, `issue edit --body/--add-label` updates it (still gated by
+FAKE_GH_EDIT), sub-issue and blocked_by POSTs are recorded (still gated by FAKE_GH_API_WRITE) and
+their GET routes answer them — a small GitHub with just enough state for a partial run to resume.
+FAKE_GH_DROP_LABEL=<name> makes `issue create` silently leave that one --label off, like a gh call
+that half-fails.
+With FAKE_GH_503=<substring>|<times>, the first <times> calls whose arguments contain the substring
+fail like a transient server error ("HTTP 503"): a counter file next to FAKE_GH_LOG (or
+FAKE_GH_STATE) tracks how many have failed. With FAKE_GH_GATE=<substring>::<path>, a matching call
+blocks until the path exists — a test holds the run mid-flight to watch progress lines arrive.
 """
 import json
 import os
+import re
 import sys
+import time
 from pathlib import Path
 
 FIXTURES = Path(os.environ.get("FAKE_GH_FIXTURES", Path(__file__).resolve().parent.parent / "fixtures"))
+
+
+def load_state() -> dict | None:
+    """The remembered issues and links, or None without FAKE_GH_STATE (the fixture-only behavior)."""
+    p = os.environ.get("FAKE_GH_STATE")
+    if not p:
+        return None
+    f = Path(p)
+    return json.loads(f.read_text()) if f.exists() else {"issues": [], "sub_issues": {}, "blocked_by": {}}
+
+
+def save_state(state: dict) -> None:
+    Path(os.environ["FAKE_GH_STATE"]).write_text(json.dumps(state, indent=1))
+
+
+def state_issue(state: dict, n: int) -> dict | None:
+    return next((i for i in state["issues"] if i["number"] == n), None)
 
 
 def answer(name: str, slurp: bool = False) -> int:
@@ -70,6 +100,25 @@ def main(args: list[str]) -> int:
     if os.environ.get("FAKE_GH_ENV_LOG"):
         with open(os.environ["FAKE_GH_ENV_LOG"], "a") as log:
             log.write(json.dumps({"args": args, "GH_TOKEN": os.environ.get("GH_TOKEN")}) + "\n")
+    gate = os.environ.get("FAKE_GH_GATE")  # "<substring>::<path>: the call blocks until the path exists"
+    if gate and "::" in gate:
+        sub, path = gate.split("::", 1)
+        if sub and sub in " ".join(args):
+            for _ in range(300):  # at most 30s, so a lost race fails the test instead of hanging it
+                if os.path.exists(path):
+                    break
+                time.sleep(0.1)
+    fail503 = os.environ.get("FAKE_GH_503")  # "<substring>|<times>: the first calls that match fail with a 503"
+    if fail503 and "|" in fail503:
+        sub, times = fail503.rsplit("|", 1)
+        base = os.environ.get("FAKE_GH_LOG") or os.environ.get("FAKE_GH_STATE")
+        if sub and sub in " ".join(args) and base:
+            mark = Path(base + ".503")
+            done = int(mark.read_text() or 0) if mark.exists() else 0
+            if done < int(times):
+                mark.write_text(str(done + 1))
+                print("fake gh: Internal Server Error (HTTP 503)", file=sys.stderr)
+                return 1
     if args[:3] == ["auth", "token", "--user"]:
         # issue #27: gh writes update notices and keyring warnings to stderr; stdout alone is the token.
         # Every success prints one alongside tok-X, so code that joins the streams stores the warning in
@@ -87,12 +136,39 @@ def main(args: list[str]) -> int:
         print("warning: fake gh: an update notice like gh's own; stdout alone is the token", file=sys.stderr)
         return 0
     if args[:2] == ["issue", "create"] and os.environ.get("FAKE_GH_CREATE"):
-        print(f"https://github.com/{args[args.index('-R') + 1]}/issues/{os.environ['FAKE_GH_CREATE']}")
+        def flag(name: str) -> str | None:
+            return args[args.index(name) + 1] if name in args else None
+        labels = [args[i + 1] for i, x in enumerate(args[:-1]) if x == "--label"]
+        drop = os.environ.get("FAKE_GH_DROP_LABEL")
+        st = load_state()
+        if st is not None:
+            n = max([i["number"] for i in st["issues"]] + [int(os.environ["FAKE_GH_CREATE"]) - 1]) + 1
+            st["issues"].append({"id": 1000 + n, "number": n, "title": flag("--title"), "body": flag("--body"),
+                                 "labels": [l for l in labels if l != drop]})
+            save_state(st)
+        else:
+            n = os.environ["FAKE_GH_CREATE"]
+        print(f"https://github.com/{args[args.index('-R') + 1]}/issues/{n}")
         return 0
     if args[:2] == ["pr", "comment"] and os.environ.get("FAKE_GH_COMMENT"):
         print(f"https://github.com/{args[args.index('-R') + 1]}/pull/{args[2]}#issuecomment-1")
         return 0
     if args[:2] in (["issue", "edit"], ["issue", "comment"], ["issue", "reopen"]) and os.environ.get("FAKE_GH_EDIT"):
+        st = load_state()
+        if st is not None and args[:2] == ["issue", "edit"]:
+            try:
+                iss = state_issue(st, int(args[2]))
+            except ValueError:
+                iss = None
+            if iss:
+                i = 0
+                while i < len(args) - 1:
+                    if args[i] == "--body":
+                        iss["body"] = args[i + 1]
+                    if args[i] == "--add-label" and args[i + 1] not in iss["labels"]:
+                        iss["labels"].append(args[i + 1])
+                    i += 1
+                save_state(st)
         print(f"https://github.com/{args[args.index('-R') + 1]}/issues/{args[2]}")
         return 0
     if args[:2] == ["pr", "create"] and os.environ.get("FAKE_GH_PR_CREATE"):
@@ -120,7 +196,21 @@ def main(args: list[str]) -> int:
                 path = path or rest[i]; i += 1
         if method != "GET":
             if os.environ.get("FAKE_GH_API_WRITE"):
-                return 0  # a write a test let through (wave adopt's POSTs): logged above, never sent
+                st = load_state()  # a write a test let through (wave adopt's POSTs): logged, never sent;
+                m = re.search(r"issues/(\d+)", path or "")  # with state, sub-issue and blocked_by links land there
+                if st is not None and m:
+                    i = 0
+                    while i < len(args) - 1:
+                        if args[i] in ("-f", "-F") and "=" in args[i + 1]:
+                            k, v = args[i + 1].split("=", 1)
+                            if k == "sub_issue_id" and "sub_issues" in path:
+                                st["sub_issues"].setdefault(m.group(1), []).append(int(v))
+                                save_state(st)
+                            if k == "issue_id" and "dependencies/blocked_by" in path:
+                                st["blocked_by"].setdefault(m.group(1), []).append(int(v))
+                                save_state(st)
+                        i += 1
+                return 0
             print(f"fake gh: refusing {method} {path}", file=sys.stderr)
             return 97
         # like GitHub itself: the endpoint exists, so an issue with no blockers / no parent answers [] / null
@@ -129,6 +219,27 @@ def main(args: list[str]) -> int:
             print("fake gh: Not Found (HTTP 404)", file=sys.stderr)
             return 1
         name = path.split("?")[0].strip("/").replace("/", "_") + ".json"
+        st = load_state()  # remembered issues answer before the fixtures: what a test created is what gh sees (#164)
+        m = re.search(r"issues/(\d+)", path or "")
+        if st is not None and m and "sub_issues" in (path or ""):
+            ids = st["sub_issues"].get(m.group(1))
+            if ids is not None:
+                stubs = [{"id": 1000 + i, "number": i} for i in ids]
+                print(json.dumps([stubs] if "--slurp" in args else stubs))
+                return 0
+        if st is not None and m and "dependencies/blocked_by" in (path or ""):
+            ids = st["blocked_by"].get(m.group(1))
+            if ids is not None:
+                stubs = [{"id": 1000 + i, "number": i} for i in ids]
+                print(json.dumps([stubs] if "--slurp" in args else stubs))
+                return 0
+        if st is not None and m and "/sub_issues" not in path and "dependencies/blocked_by" not in path:
+            iss = state_issue(st, int(m.group(1)))
+            if iss is not None:
+                out = dict(iss)
+                out["labels"] = [{"name": l} for l in iss["labels"]]
+                print(json.dumps(out))
+                return 0
         if not name.endswith(("dependencies_blocked_by.json", "_parent.json")):
             return answer(name, slurp="--slurp" in args)
         f = FIXTURES / name
