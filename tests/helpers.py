@@ -126,9 +126,12 @@ def cross_repos() -> None:
     (TMP / "two-5").mkdir()
 
 
-def run_wave(*args, cwd=None) -> subprocess.CompletedProcess:
-    """`wave.py <args>` as a user runs it, from inside the clone (or `cwd`), against the fake gh."""
-    return subprocess.run([sys.executable, str(WAVE), *args], cwd=cwd or sandbox(), capture_output=True, text=True)
+def run_wave(*args, cwd=None, home=None) -> subprocess.CompletedProcess:
+    """`wave.py <args>` as a user runs it, from inside the clone (or `cwd`), against the fake gh.
+    `home` pins HOME for the run (#114): status/doctor/install read `~/.claude/settings.json`, so the
+    hook-state tests pin a fixture home instead of whatever the machine running the suite has."""
+    env = {**os.environ, "HOME": str(home)} if home is not None else None
+    return subprocess.run([sys.executable, str(WAVE), *args], cwd=cwd or sandbox(), capture_output=True, text=True, env=env)
 
 
 def judge_pass(pr: int, verdict: str = "pass", sha: str | None = None, severity: str = "blocking",

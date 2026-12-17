@@ -17,10 +17,12 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
-from helpers import CLONE, TMP, TESTS, run_wave, sandbox, wave
+from helpers import CLONE, TMP, TESTS, WAVE, git, run_wave, sandbox, wave
 
 GUARDS = TESTS.parent / "hooks" / "guards.py"
 SETTINGS = CLONE / ".claude" / "settings.json"
+LOCAL = CLONE / ".claude" / "settings.local.json"
+EMPTY_HOME = TMP / "home-114"  # a HOME with no Claude settings at all: hook-state tests pin it (#114)
 
 _spec = importlib.util.spec_from_file_location("guards", GUARDS)
 guards = importlib.util.module_from_spec(_spec)
@@ -49,11 +51,18 @@ def write_settings(data: dict) -> None:
     SETTINGS.write_text(json.dumps(data, indent=2) + "\n")
 
 
+def write_settings_local(data: dict) -> None:
+    LOCAL.parent.mkdir(parents=True, exist_ok=True)
+    LOCAL.write_text(json.dumps(data, indent=2) + "\n")
+
+
 def reset_settings() -> None:
-    if SETTINGS.exists():
-        SETTINGS.unlink()
-    for bak in SETTINGS.parent.glob("settings.json.bak-*"):
-        bak.unlink()
+    for f in (SETTINGS, LOCAL):
+        if f.exists():
+            f.unlink()
+    for pat in ("settings.json.bak-*", "settings.local.json.bak-*"):
+        for bak in SETTINGS.parent.glob(pat):
+            bak.unlink()
 
 
 def backups() -> list[str]:
@@ -626,6 +635,166 @@ class Dogfood(unittest.TestCase):
 
     def test_a_clone_without_the_script_is_missing_target(self):
         self.assertEqual({st for st, _ in self._health(None).values()}, {"missing target"})
+
+
+class FixtureRepo114(unittest.TestCase):
+    """#114 — the hooks install must never write an absolute path into a tracked file, and status/doctor
+    must see the guards wherever they live: .claude/settings.json, .claude/settings.local.json or
+    ~/.claude/settings.json. The fixture repo is a real git checkout with a TRACKED
+    .claude/settings.json (the Lucidmate shape of the incident) and its own registry, bare remote and
+    HOME, so nothing outside TMP is read and nothing shared is dirtied."""
+
+    def home114(self) -> Path:
+        h = TMP / "home-114"
+        (h / ".claude").mkdir(parents=True, exist_ok=True)
+        return h
+
+    def fixture(self, name: str, gitignore: str | None = None, settings: dict | None = None,
+                commit_gitignore: bool = True) -> tuple[Path, Path]:
+        base = TMP / f"hooks-114-{name}"
+        base.mkdir(parents=True, exist_ok=True)
+        bare = base / "remote" / "o" / "r.git"
+        bare.parent.mkdir(parents=True, exist_ok=True)
+        git("init", "-q", "--bare", str(bare), cwd=base)
+        repo = base / "main"
+        git("clone", "-q", str(bare), str(repo), cwd=base)
+        (repo / "f.txt").write_text("one\n")
+        (repo / ".wave.json").write_text(json.dumps({"base": "main"}))
+        if settings is not None:
+            (repo / ".claude").mkdir(exist_ok=True)
+            (repo / ".claude" / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
+        if gitignore is not None:
+            (repo / ".gitignore").write_text(gitignore)
+            if commit_gitignore:
+                git("add", ".gitignore", cwd=repo)
+        git("add", ".", cwd=repo)
+        git("commit", "-q", "-m", "base", cwd=repo)
+        cfg = base / "config"
+        cfg.mkdir(exist_ok=True)
+        (cfg / "repos.json").write_text(json.dumps(
+            {"search_paths": [str(base)], "repos": {"o/r": {"path": str(repo)}}}))
+        return repo, cfg
+
+    def run_hook(self, args, repo: Path, cfg: Path, home: Path | None = None) -> subprocess.CompletedProcess:
+        env = {**os.environ, "SETWAVE_CONFIG": str(cfg)}
+        if home is not None:
+            env["HOME"] = str(home)
+        return subprocess.run([sys.executable, str(WAVE), *args], cwd=repo, capture_output=True, text=True, env=env)
+
+    def porcelain(self, repo: Path) -> str:
+        return subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True).stdout
+
+    def guard_names(self, data: dict) -> list[str]:
+        return [h["command"].split()[-1]
+                for b in data.get("hooks", {}).get("PreToolUse", []) for h in b.get("hooks", [])]
+
+    def exclude_line(self, repo: Path) -> bool:
+        gd = subprocess.run(["git", "rev-parse", "--git-dir"], cwd=repo, capture_output=True, text=True).stdout.strip()
+        exc = Path(gd) if Path(gd).is_absolute() else repo / gd
+        return ".claude/settings.local.json" in (exc / "info" / "exclude").read_text().splitlines()
+
+    def test_install_defaults_to_settings_local_and_leaves_the_tracked_file_alone(self):
+        repo, cfg = self.fixture("local-default", settings={"model": "opus"})
+        tracked = (repo / ".claude" / "settings.json").read_text()
+        p = self.run_hook(["hooks", "install"], repo, cfg, home=self.home114())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue((repo / ".claude" / "settings.local.json").is_file(),
+                        "install defaults to .claude/settings.local.json")
+        local = json.loads((repo / ".claude" / "settings.local.json").read_text())
+        self.assertEqual(sorted(self.guard_names(local)), sorted(n for n, _, _ in wave.GUARD_HOOKS))
+        self.assertEqual((repo / ".claude" / "settings.json").read_text(), tracked,
+                         "the tracked settings.json is untouched by the default install")
+        self.assertIn("settings.local.json", p.stdout)
+
+    def test_no_absolute_user_path_lands_in_the_tracked_file(self):
+        repo, cfg = self.fixture("local-abs", settings={"model": "opus"})
+        tracked = (repo / ".claude" / "settings.json").read_text()
+        p = self.run_hook(["hooks", "install"], repo, cfg, home=self.home114())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((repo / ".claude" / "settings.json").read_text(), tracked)
+        self.assertNotIn(str(GUARDS), (repo / ".claude" / "settings.json").read_text(),
+                         "the plugin's absolute path leaked into a versioned file")
+        self.assertIn(str(GUARDS), (repo / ".claude" / "settings.local.json").read_text(),
+                      "the local (untracked) file is where the absolute path belongs")
+
+    def test_shared_flag_keeps_writing_settings_json(self):
+        repo, cfg = self.fixture("shared", settings={"model": "opus"})
+        p = self.run_hook(["hooks", "install", "--shared"], repo, cfg, home=self.home114())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        data = json.loads((repo / ".claude" / "settings.json").read_text())
+        self.assertEqual(data["model"], "opus")
+        self.assertEqual(sorted(self.guard_names(data)), sorted(n for n, _, _ in wave.GUARD_HOOKS))
+        self.assertFalse((repo / ".claude" / "settings.local.json").exists(), "--shared writes the shared file only")
+
+    def test_porcelain_is_empty_after_the_default_install(self):
+        repo, cfg = self.fixture("porcelain", settings={"model": "opus"})
+        p = self.run_hook(["hooks", "install"], repo, cfg, home=self.home114())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.porcelain(repo), "", "install dirtied the main checkout:\n" + self.porcelain(repo))
+
+    def test_a_tracked_gitignore_without_the_line_is_never_edited(self):
+        repo, cfg = self.fixture("gi-tracked", gitignore="node_modules/\n", settings={"model": "opus"})
+        gi = (repo / ".gitignore").read_text()
+        p = self.run_hook(["hooks", "install"], repo, cfg, home=self.home114())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((repo / ".gitignore").read_text(), gi, "a tracked .gitignore is never edited by install")
+        self.assertIn("not in .gitignore", p.stdout, "install says plainly the file is not in .gitignore")
+        self.assertTrue(self.exclude_line(repo), "the ignore line lands in .git/info/exclude instead")
+        self.assertEqual(self.porcelain(repo), "", "the local settings stay invisible to git:\n" + self.porcelain(repo))
+
+    def test_a_gitignore_already_naming_the_file_needs_no_write(self):
+        repo, cfg = self.fixture("gi-named", gitignore=".claude/settings.local.json\n", settings={"model": "opus"})
+        gi = (repo / ".gitignore").read_text()
+        p = self.run_hook(["hooks", "install"], repo, cfg, home=self.home114())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((repo / ".gitignore").read_text(), gi)
+        self.assertIn(".gitignore", p.stdout)
+        self.assertEqual(self.porcelain(repo), "", "install dirtied the main checkout:\n" + self.porcelain(repo))
+
+    def test_an_untracked_gitignore_gets_the_line(self):
+        repo, cfg = self.fixture("gi-untracked", gitignore="node_modules/\n", commit_gitignore=False,
+                                 settings={"model": "opus"})
+        p = self.run_hook(["hooks", "install"], repo, cfg, home=self.home114())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(".claude/settings.local.json", (repo / ".gitignore").read_text(),
+                      "an untracked .gitignore is safe to extend: the line goes there")
+
+    def test_status_reads_the_local_file_and_says_so(self):
+        sandbox()
+        reset_settings()
+        write_settings_local(settings_with(lambda n: f"python3 {GUARDS} {n}"))
+        p = run_wave("hooks", "status", home=EMPTY_HOME)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.count("active"), 5, p.stdout)
+        for name, _, _ in wave.GUARD_HOOKS:
+            self.assertIn(".claude/settings.local.json", line(p.stdout, name), name)
+        self.assertNotIn("missing", p.stdout)
+
+    def test_status_reads_the_home_config_and_says_so(self):
+        sandbox()
+        reset_settings()
+        home = self.home114()
+        (home / ".claude" / "settings.json").write_text(json.dumps(settings_with(lambda n: f"python3 {GUARDS} {n}")))
+        p = run_wave("hooks", "status", home=home)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.count("active"), 5, p.stdout)
+        self.assertIn("~/.claude/settings.json", line(p.stdout, "attribution"))
+
+    def test_doctor_sees_guards_in_the_local_file(self):
+        sandbox()
+        reset_settings()
+        write_settings_local(settings_with(lambda n: f"python3 {GUARDS} {n}"))
+        ok = line(run_wave("doctor", home=EMPTY_HOME).stdout, "guard hooks installed")
+        self.assertTrue(ok.startswith("  ✓ "), ok)
+        self.assertIn("5/5", ok)
+        self.assertIn(".claude/settings.local.json", ok)
+
+    def test_status_still_reports_missing_when_the_guards_are_nowhere(self):
+        sandbox()
+        reset_settings()
+        p = run_wave("hooks", "status", home=EMPTY_HOME)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.count("missing"), 5, p.stdout)
 
 
 if __name__ == "__main__":
