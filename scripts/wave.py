@@ -2704,6 +2704,17 @@ def _read_anchor(side: Path) -> dict | None:
     return a if isinstance(a, dict) else None
 
 
+def verdict_is_round(repo: Repo, n: int, v: dict) -> bool:
+    """#145, ADR (a) — a verdict is a round verdict by provenance, not by a schema field or the command's
+    flag: its `patch_sha` is the one the delta sidecar anchor recorded (`judge-<PR>.delta.patch.sha`) and
+    the anchor's head is the verdict's `head_sha`. That is exactly what the official round flow produces
+    (templates/judge-round.md tells the judge to copy the delta's sha), so whole-mode `wave judge` — and
+    `verify`, `order`, `merge`, which re-run `judge_check` without `--since` — validate the delta it
+    certified instead of refusing it against the whole patch."""
+    a = _read_anchor(repo.handoffs / f"judge-{n}.delta.patch.sha")
+    return bool(a and v.get("patch_sha") == a.get("patch_sha") and v.get("head_sha") == a.get("head"))
+
+
 REALITY_GRADES = ("clean", "MAJOR", "BLOCKER")
 
 # #134, the reality gate: a mechanical fake-done scan, ported from claud-framework
@@ -2846,6 +2857,7 @@ def judge_check(repo: Repo, n: int, head_sha: str, round_: bool = False, body: s
     if v["head_sha"] != head_sha:
         return {"flag": "JUDGE-STALE", "detail": f"the verdict is for {v['head_sha'][:7]}, the head is {head_sha[:7]}: a push invalidates it, judge again",
                 "verdict": "pass", "head_sha": v["head_sha"], "findings": []}
+    round_ = round_ or verdict_is_round(repo, n, v)  # #145: the flag says what was asked; the provenance says what was judged
     patch_bad = judge_patch_problems(repo, n, round_, v)
     if patch_bad:
         return {"flag": "JUDGE-PATCH-STALE", "detail": patch_bad,
@@ -2940,6 +2952,10 @@ def judge_cut(repo: Repo, n: int, since: bool) -> dict:
         patch = repo.handoffs / f"judge-{n}.delta.patch"
         side = Path(f"{patch}.sha")
         old_anchor = _read_anchor(side)
+        if prev["head_sha"] == sha and patch.exists() and verdict_is_round(repo, n, prev):
+            # #145: the verdict on disk IS the round verdict this delta produced — re-cutting would write
+            # diff(head, head), an empty delta, over the one it certified. Refuse and keep the evidence.
+            return {"error": f"{key(repo, n)}: o veredito no disco já certifica este head ({sha[:7]}); rode `wave judge` sem `--since` para validar"}
         patch.write_text(repo.git(["diff", prev["head_sha"], sha]))  # the round judges <previous head>..<head>, nothing else
         files = repo.git(["diff", "--name-only", prev["head_sha"], sha]).split()
         ancestry = "" if repo.git_ok(["merge-base", "--is-ancestor", prev["head_sha"], sha])[0] \
