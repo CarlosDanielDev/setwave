@@ -129,6 +129,21 @@ def sh_ok(cmd: list[str], cwd: Path | None = None, env: dict | None = None) -> t
     return rc == 0, out + err
 
 
+def sh_retry(cmd: list[str], env: dict | None = None) -> str:
+    """`sh` that retries a transient gh failure — an HTTP 5xx is the server's side, not ours (#164) —
+    pausing between tries; 401/403/404/422 and everything else raise on the first try, as before.
+    `wave plan` used to die on one 503 in its reference-filling loop, leaving issues with unfilled
+    {{key}} bodies and no numbers.json behind."""
+    delays = (0.5, 2.0)
+    for i in range(len(delays) + 1):
+        try:
+            return sh(cmd, env=env)
+        except SystemExit as e:
+            if i == len(delays) or not re.search(r"HTTP 5\d\d", str(e)):
+                raise
+            time.sleep(delays[i])
+
+
 def token_of(slug: str, account: str) -> str:
     """The account's token, from `gh auth token` stdout only: gh writes update notices and keyring
     warnings to stderr, and one of those concatenated into GH_TOKEN silently 401s every later gh
@@ -365,7 +380,7 @@ class Repo:
 
     # -- gh / git for this repo
     def gh(self, args: list[str]) -> str:
-        return sh(["gh"] + args, env=self.env)
+        return sh_retry(["gh"] + args, env=self.env)
 
     def gh_ok(self, args: list[str]) -> tuple[bool, str]:
         return sh_ok(["gh"] + args, env=self.env)
@@ -5104,7 +5119,8 @@ GUARANTEES = [
     ("cleanup decides by the PR, not by `--merged`: a merged PR's worktree goes (a squash merge and a deleted remote included), a closed-without-merge one stays until --include-closed, an open PR, a dispatch stamp, dirt or an unpushed head always stay; every removal prints the disk it reclaims and the total", "cmd_cleanup -> worktree_state, du_kb", "removed k-6: PR #40 merged, reclaimed 12 KB (branch feat/6-merged kept); KEEP k-8: PR #42 open (in progress)", True),
     ("cleanup --stale-days N lists kept worktrees with no open PR and nothing newer than N days, with their size, and removes them only with --yes", "cmd_cleanup --stale-days", "STALE k-9: no PR, newest change 40 days ago, 12 KB — `--yes` to remove", True),
     ("doctor reports leftover worktrees with their total size", "cmd_doctor -> du_kb", "! no leftover worktrees (merged or empty): k-20 — 24 KB total — `wave cleanup`", True),
-    ("plan refuses to run twice on the same directory or titles", "cmd_plan", "numbers.json / duplicate titles refusal", False),
+    ("plan survives a partial run: the key->number map hits disk as each issue lands, a transient gh 5xx is retried, a failure past the retries exits non-zero naming the step and the issues it created, and a plain re-run finishes the interrupted run (a stale map or an unrecorded duplicate title still refuses)", "cmd_plan (numbers.json per create, sh_retry, resume by title)", "a 503 is retried; a dead run leaves the map written; re-running an interrupted dir creates nothing", True),
+    ("plan never reports success with an issue's labels missing: each created issue is read back and a label gh dropped is added (or the run exits non-zero naming the issue and the label)", "cmd_plan (label read-back after every create)", "a label gh dropped is applied through `gh issue edit --add-label`, flushed progress per issue", True),
     ("adopt turns a milestone, a label or explicit refs into an epic: sub-issues attached, textual dependencies (depends on / blocked by / after / needs, cross-repo) wired as blocked_by; an issue that already has a parent is reported, not moved", "cmd_adopt -> textual_deps, Repo.parent", "adopt report: attached / blocked by / already has a parent — reported, not moved", True),
     ("adopt reads before it writes: a second run attaches nothing twice, wires nothing twice, comments nothing twice", "cmd_adopt (sub_issues, blocked_by and comments read before every write)", "already a sub-issue / already blocked by; the second run makes no write call", True),
     ("adopt never edits a body: a missing `## Done when` gets a comment asking for observable criteria, and the lint output rides the adopt report", "cmd_adopt -> lint_body", "commented: no `## Done when`; lint: ...", True),
@@ -5267,7 +5283,10 @@ def cmd_plan(default: Repo | None, a):
     index.tsv:  key<TAB>title<TAB>labels(comma or -)<TAB>parent   (parent = a key created earlier, '#12' for an existing issue, or '-')
     deps.tsv:   blocked-key<TAB>blocker   (blocker = a key, or '#12' for an existing issue)
     Bodies may reference issues as {{key}} (-> #N) or {{key.n}} (-> N, for branch names); filled once every issue exists.
-    Creates in order, links sub-issues, wires blocked_by, applies --milestone, writes numbers.json.
+    Creates in order, links sub-issues, wires blocked_by, applies --milestone, writes numbers.json — the map hits
+    disk as each issue lands (#164), so a run that dies partway leaves a re-runnable directory: re-running without
+    --force finds its own issues by the map, repairs labels, fills the references and creates nothing new; a stale
+    map or a duplicate title this plan did not create still refuses.
     """
     repo = Repo.get(a.slug) if a.slug else default
     if repo is None:
@@ -5289,42 +5308,92 @@ def cmd_plan(default: Repo | None, a):
             print(f"{k:<6} parent={parent:<6} [{labels}] {title}")
         print(f"{len(rows)} issues, {len(deps)} dependencies — nothing created")
         return
-    if (d / "numbers.json").exists() and not a.force:
-        raise SystemExit(f"{d / 'numbers.json'} exists: this plan was already applied (issues {json.loads((d / 'numbers.json').read_text())}). Pass --force to create a second copy on purpose.")
-    existing = {i["title"] for i in json.loads(repo.gh(["issue", "list", "-R", repo.slug, "--state", "all", "--limit", "500", "--json", "title"]))}
-    dup = [t for _, t, _, _ in rows if t in existing]
-    if dup and not a.force:
-        raise SystemExit(f"{len(dup)} title(s) already exist as issues in {repo.slug} (e.g. {dup[0]!r}). Pass --force to create anyway.")
+    nj = d / "numbers.json"
     numbers: dict[str, int] = {}
     ids: dict[str, int] = {}
-    for k, title, labels, parent in rows:
-        body = (d / f"{k}.md").read_text()
-        body = fill_refs(body, numbers)
-        cmd = ["issue", "create", "-R", repo.slug, "--title", title, "--body", body]
-        for l in [x for x in labels.split(",") if x and x != "-"]:
-            cmd += ["--label", l]
-        if a.milestone:
-            cmd += ["--milestone", a.milestone]
-        url = repo.gh(cmd).strip()
-        n = int(url.rstrip("/").split("/")[-1])
-        numbers[k] = n
-        ids[k] = repo.issue(n)["id"]
-        print(f"{k} -> #{n}")
-        if parent and parent != "-":
-            parent_n = int(parent[1:]) if parent.startswith("#") else numbers[parent]   # "#12" = an existing issue
-            repo.api(f"repos/{repo.slug}/issues/{parent_n}/sub_issues", "POST", {"sub_issue_id": ids[k]})
-    for blocked, blocker in deps:
-        blocker_id = repo.issue(int(blocker[1:]))["id"] if blocker.startswith("#") else ids[blocker]   # "#12" = existing
-        repo.api(f"repos/{repo.slug}/issues/{numbers[blocked]}/dependencies/blocked_by", "POST", {"issue_id": blocker_id})
-        print(f"#{numbers[blocked]} blocked by {blocker if blocker.startswith('#') else '#' + str(numbers[blocker])}")
-    for k, title, labels, parent in rows:  # bodies that referenced later issues get their numbers now
-        body = (d / f"{k}.md").read_text()
-        if re.search(r"\{\{[\w.]+\}\}", body):
-            body = fill_refs(body, numbers)
-            repo.gh(["issue", "edit", str(numbers[k]), "-R", repo.slug, "--body", body])
-            print(f"#{numbers[k]}: references filled")
-    (d / "numbers.json").write_text(json.dumps(numbers, indent=2))
-    print(f"\n{len(rows)} issues created; key->number map in {d / 'numbers.json'}")
+    if nj.exists() and not a.force:
+        # a previous run of this same plan died partway (#164): its key->number map says which issues are
+        # already in place, and this run finishes them instead of refusing — or worse, duplicating
+        numbers = json.loads(nj.read_text())
+        for k, title, _, _ in rows:
+            if k not in numbers:
+                continue
+            try:
+                iss = repo.issue(int(numbers[k]))
+            except (SystemExit, ValueError) as e:
+                if not (isinstance(e, SystemExit) and endpoint_missing(str(e))):
+                    raise
+                iss = None
+            if iss is None or iss.get("title") != title:
+                raise SystemExit(f"{nj} names #{numbers[k]} for {k!r}, but that is not an issue titled {title!r} "
+                                 f"in {repo.slug}: the map is not this plan's. Fix or delete {nj} (or pass --force "
+                                 f"to create a second copy on purpose).")
+        have = [k for k, _, _, _ in rows if k in numbers]
+        if have:
+            print(f"finishing the interrupted run: {', '.join(f'{k} -> #{numbers[k]}' for k in have)} exists already", flush=True)
+    if not a.force:
+        pending = [r for r in rows if r[0] not in numbers]
+        if pending:
+            existing = {i["title"] for i in json.loads(repo.gh(["issue", "list", "-R", repo.slug, "--state", "all", "--limit", "500", "--json", "title"]))}
+            dup = [t for _, t, _, _ in pending if t in existing]
+            if dup:
+                raise SystemExit(f"{len(dup)} title(s) already exist as issues in {repo.slug} (e.g. {dup[0]!r}) and {nj} "
+                                 f"does not record them as this plan's: re-running would duplicate them. Pass --force to create anyway.")
+    step = "creating issues"
+    try:
+        for k, title, labels, parent in rows:
+            wanted = [x.strip() for x in labels.split(",") if x.strip() and x != "-"]
+            if k in numbers:
+                iss = repo.issue(numbers[k])  # read again, for the id and the labels: the map vouches it is this plan's
+                ids[k] = iss["id"]
+                print(f"#{numbers[k]}: {k} already exists from the interrupted run", flush=True)
+            else:
+                body = fill_refs((d / f"{k}.md").read_text(), numbers)
+                cmd = ["issue", "create", "-R", repo.slug, "--title", title, "--body", body]
+                for l in wanted:
+                    cmd += ["--label", l]
+                if a.milestone:
+                    cmd += ["--milestone", a.milestone]
+                url = repo.gh(cmd).strip()
+                n = int(url.rstrip("/").split("/")[-1])
+                numbers[k] = n
+                nj.write_text(json.dumps(numbers, indent=2))  # the map hits disk as each issue lands, never only at the end
+                step = f"reading #{n} back ({k})"
+                iss = repo.issue(n)
+                ids[k] = iss["id"]
+                print(f"{k} -> #{n}", flush=True)
+            step = f"checking the labels of {k} (#{numbers[k]})"
+            missing = [l for l in wanted if l not in [x["name"] for x in iss.get("labels", [])]]
+            for l in missing:  # a gh call can leave a --label off: the issue never stays half-labelled (#164)
+                try:
+                    repo.gh(["issue", "edit", str(numbers[k]), "-R", repo.slug, "--add-label", l])
+                except SystemExit as e:
+                    raise SystemExit(f"#{numbers[k]} ({k}): label {l!r} is missing on the issue and could not be added: {e}")
+                if l not in [x["name"] for x in repo.issue(numbers[k]).get("labels", [])]:
+                    raise SystemExit(f"#{numbers[k]} ({k}): label {l!r} is missing and `gh issue edit --add-label` did not keep it")
+                print(f"#{numbers[k]}: label {l} added", flush=True)
+            if parent and parent != "-":
+                parent_n = int(parent[1:]) if parent.startswith("#") else numbers[parent]   # "#12" = an existing issue
+                if ids[k] not in [s["id"] for s in repo.sub_issues(parent_n)]:  # never linked twice
+                    step = f"linking {k} (#{numbers[k]}) under #{parent_n}"
+                    repo.api(f"repos/{repo.slug}/issues/{parent_n}/sub_issues", "POST", {"sub_issue_id": ids[k]})
+        for blocked, blocker in deps:
+            blocker_id = repo.issue(int(blocker[1:]))["id"] if blocker.startswith("#") else ids[blocker]   # "#12" = existing
+            if blocker_id not in [s["id"] for s in repo.blocked_by(numbers[blocked])]:
+                step = f"wiring the blocked_by link of #{numbers[blocked]}"
+                repo.api(f"repos/{repo.slug}/issues/{numbers[blocked]}/dependencies/blocked_by", "POST", {"issue_id": blocker_id})
+            print(f"#{numbers[blocked]} blocked by {blocker if blocker.startswith('#') else '#' + str(numbers[blocker])}", flush=True)
+        for k, title, labels, parent in rows:  # bodies that referenced later issues get their numbers now
+            body = (d / f"{k}.md").read_text()
+            if re.search(r"\{\{[\w.]+\}\}", body):
+                step = f"filling the references of {k} (#{numbers[k]})"
+                repo.gh(["issue", "edit", str(numbers[k]), "-R", repo.slug, "--body", fill_refs(body, numbers)])
+                print(f"#{numbers[k]}: references filled", flush=True)
+    except SystemExit as e:
+        raise SystemExit(f"wave plan failed at {step}: {e}\ncreated so far: "
+                         f"{', '.join(f'{k} -> #{n}' for k, n in numbers.items()) or '(nothing)'}; the key->number map is in {nj} — "
+                         f"re-run `wave plan {d}` (no --force) and it resumes from there")
+    print(f"\n{len(rows)} issues created; key->number map in {nj}", flush=True)
 
 
 # ---------------------------------------------------------------- adopt

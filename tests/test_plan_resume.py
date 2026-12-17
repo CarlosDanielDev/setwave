@@ -110,8 +110,11 @@ class Resume(PlanCase, unittest.TestCase):
         before = json.loads(shared.read_text())
         p2 = self.run_plan(d, "t3b", state=shared, **common)
         self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
-        self.assertEqual(json.loads(shared.read_text())["issues"], before["issues"],
+        after = json.loads(shared.read_text())["issues"]
+        self.assertEqual([i["number"] for i in after], [i["number"] for i in before["issues"]],
                          "the re-run created no new issue")
+        self.assertEqual([i["labels"] for i in after], [i["labels"] for i in before["issues"]],
+                         "the re-run changed no label")
         self.assertFalse([c for c in self.calls("t3b") if c[:2] == ["issue", "create"]])
         self.assertFalse([c for c in self.calls("t3b") if c[0] == "api" and "POST" in c],
                          "existing links are not re-posted")

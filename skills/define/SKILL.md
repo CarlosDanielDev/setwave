@@ -98,7 +98,7 @@ wave plan plans/<slug>              # only after an explicit OK in this conversa
 wave lint <the new numbers>
 ```
 
-No other step in this skill writes to GitHub — issue creation, body edits, comments: none of them happen here. `wave plan` is the door the owner sees: it refuses a directory already applied (`numbers.json`) and titles that already exist as issues, so a session cannot create a second copy by running twice. **Refining an existing issue** produces the refined body as a draft in the plan directory and hands it to the owner — this skill does not edit issues; a tool that writes bodies (`wave amend`, #14 in this plugin's repo) will be that door when it lands.
+No other step in this skill writes to GitHub — issue creation, body edits, comments: none of them happen here. `wave plan` is the door the owner sees: it refuses a directory whose `numbers.json` is not that plan's and titles that exist as issues without a recorded key, so a session cannot create a second copy by running twice — its own interrupted run finishes instead. **Refining an existing issue** produces the refined body as a draft in the plan directory and hands it to the owner — this skill does not edit issues; a tool that writes bodies (`wave amend`, #14 in this plugin's repo) will be that door when it lands.
 
 ## Pendencies block Ready
 

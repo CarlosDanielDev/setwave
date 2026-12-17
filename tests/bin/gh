@@ -221,16 +221,18 @@ def main(args: list[str]) -> int:
         name = path.split("?")[0].strip("/").replace("/", "_") + ".json"
         st = load_state()  # remembered issues answer before the fixtures: what a test created is what gh sees (#164)
         m = re.search(r"issues/(\d+)", path or "")
-        if st is not None and m and "sub_issues" in (path or ""):
+        if st is not None and m and "/sub_issues" in (path or ""):
             ids = st["sub_issues"].get(m.group(1))
             if ids is not None:
-                stubs = [{"id": 1000 + i, "number": i} for i in ids]
+                stubs = [{"id": i, **({"number": iss["number"]} if (iss := state_issue(st, i)) else {})}
+                         for i in ids]  # the links carry issue ids, exactly as the POSTs brought them
                 print(json.dumps([stubs] if "--slurp" in args else stubs))
                 return 0
         if st is not None and m and "dependencies/blocked_by" in (path or ""):
             ids = st["blocked_by"].get(m.group(1))
             if ids is not None:
-                stubs = [{"id": 1000 + i, "number": i} for i in ids]
+                stubs = [{"id": i, **({"number": iss["number"]} if (iss := state_issue(st, i)) else {})}
+                         for i in ids]
                 print(json.dumps([stubs] if "--slurp" in args else stubs))
                 return 0
         if st is not None and m and "/sub_issues" not in path and "dependencies/blocked_by" not in path:
@@ -240,12 +242,12 @@ def main(args: list[str]) -> int:
                 out["labels"] = [{"name": l} for l in iss["labels"]]
                 print(json.dumps(out))
                 return 0
-        if not name.endswith(("dependencies_blocked_by.json", "_parent.json")):
+        if not name.endswith(("dependencies_blocked_by.json", "_parent.json", "_sub_issues.json")):
             return answer(name, slurp="--slurp" in args)
         f = FIXTURES / name
         if f.exists():
             return answer(name, slurp="--slurp" in args)
-        print("[]" if "dependencies_blocked_by" in name else "null")
+        print("[]" if ("dependencies_blocked_by" in name or "_sub_issues" in name) else "null")
         return 0
     if args[:2] == ["pr", "list"]:
         name = per_repo(args, f"pr_list_{args[args.index('--state') + 1]}")

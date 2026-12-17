@@ -42,7 +42,7 @@ The loop is the same on any agent CLI; only who spawns the agents changes. **Cla
 
 ## Planning an epic (the other half)
 
-The audit session writes one body per issue to a directory plus `index.tsv` (`key<TAB>title<TAB>labels<TAB>parent-key`) and `deps.tsv` (`blocked<TAB>blocker`), bodies referencing each other as `{{key}}`; `wave plan <dir> --milestone "..."` creates them in order, links sub-issues, wires `blocked_by`, fills the numbers, and writes `numbers.json`. It refuses to run twice on the same directory or the same titles. `wave lint` afterwards.
+The audit session writes one body per issue to a directory plus `index.tsv` (`key<TAB>title<TAB>labels<TAB>parent-key`) and `deps.tsv` (`blocked<TAB>blocker`), bodies referencing each other as `{{key}}`; `wave plan <dir> --milestone "..."` creates them in order, links sub-issues, wires `blocked_by`, fills the numbers, and writes `numbers.json`. It refuses a directory whose `numbers.json` is not that plan's (a stale map, or titles that exist without a recorded key); a run that died partway is finished by re-running it as-is — no second copy. `wave lint` afterwards.
 
 ## Guarantees
 
