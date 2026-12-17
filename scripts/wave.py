@@ -2508,13 +2508,23 @@ def select_prs(default: Repo | None, refs: list[str], epic: str | None) -> list[
     return [(default, p) for p in default.open_prs()]
 
 
-def manifest_version_changes(repo: Repo, head: str) -> list[str]:
+def pr_base(repo: Repo, pr: dict) -> str:
+    """Every PR-scoped diff/log cuts against the PR's own base (#143): `baseRefName` from the same API
+    payload that named the head, falling back to the repo base only when GitHub answers without it.
+    The default branch is wrong for a PR whose base is an orphan branch (gh-pages vs main): no merge-base
+    exists, so `origin/<default>...origin/<head>` fails where git is strict and reads a whole-tree diff
+    (invented protected touches, invented version bumps) where it is not. Dispatch and resolve already
+    did this; judge and verify now cut the same way."""
+    return pr.get("baseRefName") or repo.base
+
+
+def manifest_version_changes(repo: Repo, base: str, head: str) -> list[str]:
     """The added `"version"` lines the PR's diff carries in `.claude-plugin/*.json`, as `path: line` —
     the detail a non-Release refusal names. Only added lines count: a changed version is one change,
     and the `-` side of the same hunk is that change seen from behind."""
     out = []
     path = None
-    diff = repo.git(["diff", f"origin/{repo.base}...origin/{head}", "--", ".claude-plugin/*.json"])
+    diff = repo.git(["diff", f"origin/{base}...origin/{head}", "--", ".claude-plugin/*.json"])
     for line in diff.splitlines():
         if line.startswith("diff --git "):
             path = line.split(" b/")[-1]
@@ -2557,6 +2567,7 @@ def classify_checks(repo: Repo, checks_error: bool, checks: dict) -> tuple[str |
 
 def verify_one(repo: Repo, pr: dict, epic_nodes: dict | None = None) -> dict:
     head = pr["headRefName"]
+    base = pr_base(repo, pr)  # the PR's own base for every scan below (#143); never the default branch
     # the fetch starts first, and the gh reads that do not need it run while it downloads (#167): every
     # future is collected exactly where the serial read sat, so a failure surfaces in the same order as
     # before — the fetch first, then the diffs, then the gh reads
@@ -2568,15 +2579,15 @@ def verify_one(repo: Repo, pr: dict, epic_nodes: dict | None = None) -> dict:
         subs_f = pool.submit(repo.sub_issues, n_issue) if n_issue else None
         bl_f = pool.submit(repo.blocked_by, n_issue) if n_issue else None
         fetching.result()
-        commits = repo.git(["log", "--format=%B", f"origin/{repo.base}..origin/{head}"])
+        commits = repo.git(["log", "--format=%B", f"origin/{base}..origin/{head}"])
         attribution = bool(ATTRIBUTION.search(body + commits))
         touched = []
         if repo.protected:
-            diff = repo.git(["diff", "--name-only", f"origin/{repo.base}...origin/{head}", "--"] + repo.protected)
+            diff = repo.git(["diff", "--name-only", f"origin/{base}...origin/{head}", "--"] + repo.protected)
             touched = [l for l in diff.splitlines() if l.strip()]
         # the version bump belongs to the owner's release ritual (a PR titled `Release ...`, as #49 was): any
         # other PR that moves the manifest version line is refused, however correct the number it carries
-        version_bumps = [] if (pr.get("title") or "").startswith("Release") else manifest_version_changes(repo, head)
+        version_bumps = [] if (pr.get("title") or "").startswith("Release") else manifest_version_changes(repo, base, head)
         checks = checks_f.result()
         checks_error = checks is None
         if checks_error:
@@ -2584,7 +2595,7 @@ def verify_one(repo: Repo, pr: dict, epic_nodes: dict | None = None) -> dict:
         ci_word, bad = classify_checks(repo, checks_error, checks)
         no_ci = ci_word == "NO-CI"
         # sibling issues that cite a file this PR touched: the next wave inherits this change
-        touched_files = repo.git(["diff", "--name-only", f"origin/{repo.base}...origin/{head}"]).split()
+        touched_files = repo.git(["diff", "--name-only", f"origin/{base}...origin/{head}"]).split()
         siblings = []
         for nd in (epic_nodes or {}).values():
             iss = nd["issue"]
@@ -2604,7 +2615,7 @@ def verify_one(repo: Repo, pr: dict, epic_nodes: dict | None = None) -> dict:
             if open_bl:
                 contradictions.append(f"#{n_issue} still blocked by " + ", ".join(f"#{b['number']}" for b in open_bl) + ": merging it would break the dependency order")
     # GitHub closes every ref a closing keyword names in the body *or in any commit message* once the PR merges
-    log = repo.git(["log", "--format=%h%x1f%B%x1e", f"origin/{repo.base}..origin/{head}"])
+    log = repo.git(["log", "--format=%h%x1f%B%x1e", f"origin/{base}..origin/{head}"])
     texts = [("body", body)] + [("commit " + h, msg) for h, _, msg in (c.strip().partition("\x1f") for c in log.split("\x1e")) if h]
     refs = [(where, m.group(0), m.group(1) or repo.slug, int(m.group(2))) for where, t in texts for m in CLOSES.finditer(t)]
     own = n_issue or (int(m_branch.group(1)) if m_branch else None) or next((n for _, _, s, n in refs if s == repo.slug), None)
@@ -3026,8 +3037,9 @@ def judge_cut(repo: Repo, n: int, since: bool) -> dict:
         patch = repo.handoffs / f"judge-{n}.patch"
         side = Path(f"{patch}.sha")
         old_anchor = _read_anchor(side)
-        patch.write_text(repo.git(["diff", f"origin/{repo.base}...{head}"]))  # base...head is by construction the diff of the files the PR touches
-        files = repo.git(["diff", "--name-only", f"origin/{repo.base}...{head}"]).split()
+        base = f"origin/{pr_base(repo, pr)}"  # the PR's own base, not the default branch (#143)
+        patch.write_text(repo.git(["diff", f"{base}...{head}"]))  # base...head is by construction the diff of the files the PR touches
+        files = repo.git(["diff", "--name-only", f"{base}...{head}"]).split()
     digest = hashlib.sha256(patch.read_bytes()).hexdigest()
     side.write_text(json.dumps({"head": sha, "patch_sha": digest}))  # the cut anchor (#108): what the patch was, at what head
     return {"pr": pr, "sha": sha, "patch": patch, "digest": digest, "files": files, "prev": prev, "ancestry": ancestry,

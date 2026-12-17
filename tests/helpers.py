@@ -102,6 +102,46 @@ def sandbox() -> Path:
 
 
 ONE, TWO = TMP / "one", TMP / "two"
+PAGES = TMP / "pages"  # not "p": tests/test_progress_bar.py builds its seat fixture there
+
+
+def pages_repo() -> None:
+    """The orphan-base world of issue #143 (maestro#1089): repo o/p whose `gh-pages` branch shares no
+    commit with `main`, and PR 40 (pages-index -> gh-pages, one changed file) against it. `main` carries
+    no `.claude-plugin/` and no `locked/`; both live only on the orphan base, so a diff cut against the
+    default branch invents a protected touch and a version bump the PR never made. Idempotent, like sandbox()."""
+    sandbox()
+    if (TMP / "remote" / "o" / "p.git").exists():
+        return
+    bare = TMP / "remote" / "o" / "p.git"
+    bare.parent.mkdir(parents=True, exist_ok=True)
+    git("init", "-q", "--bare", str(bare), cwd=TMP)
+    git("clone", "-q", str(bare), str(PAGES), cwd=TMP)
+    (PAGES / ".wave.json").write_text(json.dumps({"base": "main", "protected": ["locked/"]}))
+    git("add", ".", cwd=PAGES)
+    git("commit", "-q", "-m", "main: config", cwd=PAGES)
+    git("push", "-q", "origin", "main", cwd=PAGES)
+    git("checkout", "-q", "--orphan", "gh-pages", cwd=PAGES)  # keeps the index: empty it
+    git("rm", "-rqf", ".", cwd=PAGES)
+    (PAGES / "site.css").write_text("body { color: black }\n")
+    (PAGES / "locked").mkdir()
+    (PAGES / "locked" / "k.txt").write_text("k\n")
+    (PAGES / ".claude-plugin").mkdir()
+    (PAGES / ".claude-plugin" / "plugin.json").write_text('{\n  "name": "p",\n  "version": "0.1.0"\n}\n')
+    (PAGES / "index.html").write_text("<h1>one</h1>\n")
+    git("add", ".", cwd=PAGES)
+    git("commit", "-q", "-m", "pages: base", cwd=PAGES)
+    git("push", "-q", "origin", "gh-pages", cwd=PAGES)
+    git("checkout", "-q", "-b", "pages-index", "gh-pages", cwd=PAGES)
+    (PAGES / "index.html").write_text("<h1>two</h1>\n")
+    git("add", ".", cwd=PAGES)
+    git("commit", "-q", "-m", "pages: index update", cwd=PAGES)
+    git("push", "-q", "origin", "pages-index", cwd=PAGES)
+    git("checkout", "-q", "main", cwd=PAGES)
+    reg_file = TMP / "config" / "repos.json"
+    reg = json.loads(reg_file.read_text())
+    reg["repos"]["o/p"] = {"path": str(PAGES)}
+    reg_file.write_text(json.dumps(reg))
 
 
 def cross_repos() -> None:
