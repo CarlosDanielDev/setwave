@@ -1423,36 +1423,76 @@ def with_done_when(body: str, items: str) -> str:
     return insert_before(body, HANDOFF, "## Done when\n\n" + items.rstrip("\n") + "\n\n")
 
 
+def held_by(chain: list[str], blocker: str) -> str:
+    """The chain that holds a leaf back, named nearest ancestor first: `parent ← grandparent ← blocker` (#147)."""
+    return " ← ".join([*chain, blocker])
+
+
 def candidates(nodes: dict[str, dict]) -> list[dict]:
     out = []
     open_leaves = [nd for nd in sorted(leaves(nodes), key=lambda d: (d["repo"], d["number"])) if nd["issue"]["state"] == "open"]
     leaf_repos = sorted({nd["repo"] for nd in open_leaves})
+    chains = {}  # leaf key -> its ancestors' keys, nearest first (#147): the chain whose open blockers hold it back
+    for nd in open_leaves:
+        chain, p = [], nd["parent"]
+        while p and p in nodes:  # an ancestor outside the fetched tree ends the climb: there is no node to read
+            chain.append(p)
+            p = nodes[p]["parent"]
+        chains[nd["key"]] = chain
+    anc_keys = sorted({k for ch in chains.values() for k in ch})
     with ThreadPoolExecutor(max_workers=min(DATA_WORKERS, len(leaf_repos)) or 1) as pool:
         list(pool.map(lambda s: Repo.get(s).open_prs(), leaf_repos))  # warm the per-repo PR cache once, in parallel (#167)
         blocked = list(pool.map(lambda nd: Repo.get(nd["repo"]).blocked_by(nd["number"]), open_leaves))
+        anc_bl = dict(zip(anc_keys, pool.map(lambda k: Repo.get(nodes[k]["repo"]).blocked_by(nodes[k]["number"]), anc_keys)))
     for nd, bl in zip(open_leaves, blocked):
         iss = nd["issue"]
         repo = Repo.get(nd["repo"])
         n = nd["number"]
+        ch = chains[nd["key"]]
         blockers = [f"{slug_of_api(b['repository_url'])}#{b['number']}" for b in bl if b["state"] == "open"]
+        # the leaf inherits the tree state it lives under (#147): an open blocker on any ancestor holds it back,
+        # named as the chain (`parent ← grandparent ← blocker`); a closed one releases, like its own
+        via = [held_by(ch[:i + 1], f"{slug_of_api(b['repository_url'])}#{b['number']}")
+               for i, ak in enumerate(ch) for b in anc_bl[ak] if b["state"] == "open"]
         pr = pr_for_issue(repo, n)
         wt = repo.worktree(n)
         items = done_when(iss.get("body") or "")
         done = bool(items) and all(i["state"] != "open" for i in items)  # open, yet nothing left to do: not dispatched
         lv = liveness(repo, n, wt) if wt.exists() else None
-        state = ("blocked" if blockers else "in-progress" if pr else "done-unclosed" if done
+        state = ("blocked" if blockers or via else "in-progress" if pr else "done-unclosed" if done
                  else "agent-exhausted" if lv and no_progress(lv) >= RETRY_CEILING
                  else "worktree" if wt.exists() else "ready")
         out.append({"key": nd["key"], "repo": repo.slug, "number": n, "title": iss["title"], "branch": branch_for(iss),
-                    "blocked_by": blockers, "pr": pr["number"] if pr else None,
+                    "blocked_by": blockers, "blocked_via": via, "pr": pr["number"] if pr else None,
                     "worktree": str(wt) if wt.exists() else None, "done": done, "state": state,
                     "liveness": lv,
                     "ready": state == "ready"})
     # every open leaf is in exactly one state: `state` is a single value, so the states cannot overlap;
-    # what a later edit could break is READY, so READY must mean "nothing else holds", and nothing less
-    assert all(c["ready"] == (not c["blocked_by"] and not c["pr"] and not c["worktree"] and not c["done"]) for c in out), \
-        [c["key"] for c in out if c["ready"] != (not c["blocked_by"] and not c["pr"] and not c["worktree"] and not c["done"])]
+    # what a later edit could break is READY, so READY must mean "nothing else holds", and nothing less —
+    # no ancestor with an open blocker included (#147)
+    assert all(c["ready"] == (not c["blocked_by"] and not c["blocked_via"] and not c["pr"] and not c["worktree"] and not c["done"]) for c in out), \
+        [c["key"] for c in out if c["ready"] != (not c["blocked_by"] and not c["blocked_via"] and not c["pr"] and not c["worktree"] and not c["done"])]
     return out
+
+
+def ancestor_blockers(repo: Repo, n: int) -> list[str]:
+    """The chains of open blockers above `n`, climbed through the parent endpoint (no tree in hand, #147):
+    each entry names the path `parent ← grandparent ← blocker`, nearest first. A closed blocker releases —
+    the same `state == "open"` filter the leaf's own blockers use. A loop in the parent chain ends the climb."""
+    via, chain, seen = [], [], set()
+    p = repo.parent(n)
+    while p is not None:
+        r = Repo.get(slug_of_api(p["repository_url"]))
+        k = key(r, p["number"])
+        if k in seen:
+            break
+        seen.add(k)
+        chain.append(k)
+        for b in r.blocked_by(p["number"]):
+            if b["state"] == "open":
+                via.append(held_by(chain, f"{slug_of_api(b['repository_url'])}#{b['number']}"))
+        p = r.parent(p["number"])
+    return via
 
 
 def premises_for(repo: Repo, n: int) -> list[tuple[str, bool, str]]:
@@ -1461,6 +1501,7 @@ def premises_for(repo: Repo, n: int) -> list[tuple[str, bool, str]]:
     subs = repo.sub_issues(n)
     bl = repo.blocked_by(n)
     open_bl = [b for b in bl if b["state"] == "open"]
+    via = ancestor_blockers(repo, n)
     pr = pr_for_issue(repo, n)
     wt = repo.worktree(n)
     lv = liveness(repo, n, wt) if wt.exists() else None
@@ -1470,6 +1511,7 @@ def premises_for(repo: Repo, n: int) -> list[tuple[str, bool, str]]:
         ("it is a leaf (no sub-issues)", not subs, f"{len(subs)} sub-issues" if subs else "none"),
         ("it is open", iss["state"] == "open", iss["state"]),
         ("every blocker is closed", not open_bl, ", ".join(f"{slug_of_api(b['repository_url'])}#{b['number']} {b['state']}" for b in bl) or "no blockers"),
+        ("no ancestor with an open blocker", not via, "; ".join(via) or "none up to the root"),
         ("no open PR closes it", pr is None, f"PR #{pr['number']} ({pr['headRefName']})" if pr else "none"),
         ("no worktree exists for it", not wt.exists(), f"{wt} ({lv['verdict']}, nothing changed for {lv['idle_min']} min)" if lv else str(wt)),
         ("an item of its Done when is still open", not items or bool(left),
@@ -1480,8 +1522,13 @@ def premises_for(repo: Repo, n: int) -> list[tuple[str, bool, str]]:
 def why(c: dict) -> str:
     if c["ready"]:
         return "READY"
+    held = []
     if c["blocked_by"]:
-        return "blocked by " + ", ".join(c["blocked_by"])
+        held.append("blocked by " + ", ".join(c["blocked_by"]))
+    if c.get("blocked_via"):  # #147: the tree state above the leaf, named as the chain that holds it
+        held.append("blocked via " + ", ".join(c["blocked_via"]))
+    if held:
+        return "; ".join(held)
     if c["pr"]:
         return f"in progress (PR #{c['pr']})"
     if c.get("done"):
