@@ -4450,12 +4450,24 @@ def cmd_doctor(default: Repo | None, a) -> None:
                 checks.append((f"provider for `{role}` is installed", False, str(e), True))
         checks.append(("protected paths declared", bool(r.protected), ", ".join(r.protected) or "none: verify cannot guard anything — `repos add . --protected <paths>`", False))
         hstate, hwhys = guard_scan(r.root)
-        hbroken = sorted(n for n, (st, _, _) in hstate.items() if st == "broken")
-        hgone = sorted(n for n, (st, _, _) in hstate.items() if st == "missing target")
-        hmissing = sorted(n for n, (st, _, _) in hstate.items() if st == "missing")
-        hunsafe = sorted(n for n, (st, _, _) in hstate.items() if st == "untrusted")
-        hactive_files = sorted({f for st, _, fs in hstate.values() if st == "active" for f in fs})
-        hsum = f"{sum(st == 'active' for st, _, _ in hstate.values())}/{len(GUARD_HOOKS)} active"
+
+        def hbucket(st_wanted: str) -> list[str]:  # winner entries and notes alike: a lookalike or a dead
+            out = []                                # entry in one file is named even when the guard runs elsewhere (#114)
+            for n, (st, d, _files, notes) in hstate.items():
+                hits = [f"{nd} [{nst}]" for nst, nd, _ in notes if nst == st_wanted]
+                if st == st_wanted:
+                    hits.append(f"{d} [{st_wanted}]" if d else st_wanted)
+                if hits:
+                    out.append(f"{n} -> {'; '.join(hits)}")
+            return sorted(out)
+
+        hbroken = sorted(n for n, (st, _, _, notes) in hstate.items()
+                         if st == "broken" or any(nst == "broken" for nst, _, _ in notes))
+        hgone = hbucket("missing target")
+        hunsafe = hbucket("untrusted")
+        hmissing = sorted(n for n, (st, _, _, _) in hstate.items() if st == "missing")
+        hactive_files = sorted({f for st, _, fs, _n in hstate.values() if st == "active" for f in fs})
+        hsum = f"{sum(st == 'active' for st, _, _, _n in hstate.values())}/{len(GUARD_HOOKS)} active"
         if hactive_files:
             hsum += f" ({', '.join(hactive_files)})"
         if hwhys:
@@ -4463,9 +4475,9 @@ def cmd_doctor(default: Repo | None, a) -> None:
         if hmissing:
             hsum += f", missing: {', '.join(hmissing)} — `wave hooks install`"
         if hgone:
-            hsum += f", missing target: {'; '.join(f'{n} -> {hstate[n][1]}' for n in hgone)} — the plugin moved, `wave hooks install`"
+            hsum += f", missing target: {'; '.join(hgone)} — the plugin moved, `wave hooks install`"
         if hunsafe:
-            hsum += f", untrusted (not the plugin's guards.py, not run): {'; '.join(f'{n} -> {hstate[n][1]}' for n in hunsafe)} — `wave hooks install`"
+            hsum += f", untrusted (not the plugin's guards.py, not run): {'; '.join(hunsafe)} — `wave hooks install`"
         if hbroken:
             hsum += f", broken: {', '.join(hbroken)}"
         checks.append(("guard hooks installed", not (hwhys or hmissing or hgone or hunsafe or hbroken), hsum, False))
@@ -4589,28 +4601,33 @@ def guard_sources(root: Path) -> list[tuple[Path, str]]:
 GUARD_STATE_RANK = ["active", "broken", "untrusted", "missing target", "missing"]
 
 
-def guard_scan(root: Path) -> tuple[dict[str, tuple[str, str, list[str]]], list[str]]:
-    """Per guard across every file in guard_sources: (state, detail, files) — the best state wins, so a
-    guard running from any file reads active and `files` names where its running entries live (#114);
-    problems carry the file too (`<detail> (<file>)`). Second item: the files that exist but cannot be
-    read, as `<label> <why>`."""
-    merged = {name: ["missing", "", []] for name, _, _ in GUARD_HOOKS}
+def guard_scan(root: Path) -> tuple[dict[str, tuple[str, str, list[str], list[tuple[str, str, str]]]], list[str]]:
+    """Per guard across every file in guard_sources: (state, detail, files, notes) — the best state wins, so a
+    guard running from any file reads active and `files` names where its running entries live; `notes` carry
+    every non-missing entry that lost the ranking (`detail (file)` + state), so a lookalike or a dead entry in
+    one file is named even when the guard also runs from another (#114). Second item: the files that exist but
+    cannot be read, as `<label> <why>`."""
+    found: dict[str, list[tuple[str, str, str]]] = {name: [] for name, _, _ in GUARD_HOOKS}
     whys: list[str] = []
     for path, label in guard_sources(root):
         data, why = load_settings(path)
         if why:
             whys.append(f"{label} {why}")
         for name, (st, detail) in guard_health(guard_entries(data, root) if data is not None else {}, root).items():
-            slot = merged[name]
-            if st == "missing":
-                continue
-            if GUARD_STATE_RANK.index(st) < GUARD_STATE_RANK.index(slot[0]):
-                merged[name] = [st, f"{detail} ({label})" if detail else "", [label]]
-            elif st == slot[0]:
-                extra = f"{detail} ({label})" if detail else label
-                slot[1] = "; ".join(x for x in (slot[1], extra) if x)
-                slot[2].append(label)
-    return {n: (s, d, list(f)) for n, (s, d, f) in merged.items()}, whys
+            if st != "missing":
+                found[name].append((st, f"{detail} ({label})" if detail else "", label))
+    out: dict[str, tuple[str, str, list[str], list[tuple[str, str, str]]]] = {}
+    for name, items in found.items():
+        if not items:
+            out[name] = ("missing", "", [], [])
+            continue
+        win = min(GUARD_STATE_RANK.index(st) for st, _, _ in items)
+        st = GUARD_STATE_RANK[win]
+        out[name] = (st,
+                     "; ".join(d for s, d, _ in items if s == st and d),
+                     [lb for s, _, lb in items if s == st],
+                     [(s, d, lb) for s, d, lb in items if s != st])
+    return out, whys
 
 
 def trusted_files(root: Path, skip: Path) -> dict[str, list[str]]:
@@ -4743,7 +4760,7 @@ def cmd_hooks(default: Repo | None, a) -> None:
         print(f"guard hooks of {default.slug} — {', '.join(scanned)}")
         state, _ = guard_scan(default.root)
         for name, matcher, what in GUARD_HOOKS:
-            st, detail, files = state[name]
+            st, detail, files, notes = state[name]
             if st == "missing":
                 print(f"  {name:<18} missing  ({what}) — `wave hooks install`")
             elif st == "untrusted":
@@ -4753,7 +4770,8 @@ def cmd_hooks(default: Repo | None, a) -> None:
             elif st == "broken":
                 print(f"  {name:<18} broken   ping failed: {detail} — check the plugin checkout")
             else:
-                print(f"  {name:<18} active  {', '.join(files)}")
+                extra = " — also: " + "; ".join(f"{d or lb} [{nst}]" for nst, d, lb in notes) if notes else ""
+                print(f"  {name:<18} active  {', '.join(files)}{extra}")
         return
     if a.check:
         if data is None:
@@ -4805,7 +4823,11 @@ def cmd_hooks(default: Repo | None, a) -> None:
         print(f"{len(todo)} hook(s) would be added: {', '.join(name for name, _ in todo)} — nothing written (--dry-run)")
         return
     backup = None
-    if a.shared and path.exists():  # the local file is untracked: there is no versioned state to back up (#114)
+    if not a.shared and sh_ok(["git", "ls-files", "--error-unmatch", ".claude/settings.local.json"],
+                              cwd=default.root)[0]:
+        raise SystemExit("hooks refused: .claude/settings.local.json is tracked by git — untrack it, or pass "
+                         "--shared to write .claude/settings.json; install never dirties the checkout (#114)")
+    if a.shared and path.exists():  # the local file is untracked (a tracked one is refused above): nothing versioned to back up (#114)
         backup = path.with_name(f"{path.name}.bak-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}")
         while backup.exists():
             backup = path.with_name(f"{backup.name}-1")

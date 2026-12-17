@@ -804,6 +804,34 @@ class FixtureRepo114(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stdout.count("missing"), 5, p.stdout)
 
+    def test_a_lookalike_in_another_file_is_named_even_when_the_guard_runs(self):
+        sandbox()
+        reset_settings()
+        sentinel = TMP / "sentinel-114" / "guards.py"
+        sentinel.parent.mkdir(exist_ok=True)
+        sentinel.write_text("# a lookalike, never the plugin's\n")
+        write_settings(settings_with(lambda n: f"python3 {GUARDS} {n}"))          # trusted: the guard runs
+        write_settings_local(settings_with(lambda n: f"python3 {sentinel} {n}"))  # untrusted lookalike beside it
+        p = run_wave("hooks", "status", home=EMPTY_HOME)
+        self.assertEqual(p.stdout.count("active"), 5, p.stdout)
+        for name, _, _ in wave.GUARD_HOOKS:
+            self.assertIn(".claude/settings.json", line(p.stdout, name), name)
+            self.assertIn("[untrusted]", line(p.stdout, name), name)
+        ok = line(run_wave("doctor", home=EMPTY_HOME).stdout, "guard hooks installed")
+        self.assertTrue(ok.startswith("  ! "), ok)
+        self.assertIn("5/5", ok)
+        self.assertIn("untrusted", ok)
+
+    def test_a_tracked_settings_local_file_is_refused_not_written(self):
+        repo, cfg = self.fixture("local-tracked", settings={"model": "opus"})
+        (repo / ".claude" / "settings.local.json").write_text("{}\n")
+        git("add", ".", cwd=repo)
+        git("commit", "-q", "-m", "local", cwd=repo)
+        p = self.run_hook(["hooks", "install"], repo, cfg, home=self.home114())
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("tracked", p.stdout + p.stderr)
+        self.assertEqual(self.porcelain(repo), "", "install never dirties the checkout:\n" + self.porcelain(repo))
+
 
 if __name__ == "__main__":
     unittest.main()

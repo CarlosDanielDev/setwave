@@ -25,7 +25,12 @@ TMP = Path(_tmp.name).resolve()
 CLONE = TMP / "r"
 
 (TMP / "gitconfig").write_text("[user]\n\tname = Test\n\temail = test@example.com\n"
-                               "[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n")
+                               "[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n"
+                               # core.excludesFile: the runner's real global git ignore must not reach the
+                               # tests — on a machine that ignores .claude/settings.local.json the #114
+                               # porcelain pins would pass without the plugin's own ignore logic running
+                               "[core]\n\texcludesFile = " + str(TMP / "gitignore-global") + "\n")
+(TMP / "gitignore-global").touch()
 os.environ.update({
     "PATH": f"{TESTS / 'bin'}{os.pathsep}{os.environ['PATH']}",
     "SETWAVE_CONFIG": str(TMP / "config"),
