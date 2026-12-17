@@ -216,6 +216,19 @@ class Schema(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertTrue(wave.verdict_problems(body))
 
+    def test_an_empty_concerns_is_accepted_only_when_a_recheck_not_fixed_justifies_it(self):
+        # #156: a round that fixed the blocking finding while an earlier nit stands (a previous nit is
+        # never reopened) honestly reports `concerns` with no finding at all — the `not fixed` in the
+        # recheck is the standing finding. A `fail` is never empty, and a `concerns` with nothing to
+        # point at — no recheck, or a recheck that answers `fixed` — is still refused.
+        empty = {"verdict": "concerns", "head_sha": "0" * 40, "reality": "clean", "findings": []}
+        self.assertTrue(wave.verdict_problems(empty), "whole mode: no recheck, no finding, no acceptance")
+        self.assertTrue(wave.verdict_problems({**empty, "recheck": [{"file": "a.py", "line": 1, "status": "fixed"}]}),
+                        "every previous finding fixed and no new one: that is a `pass`, not an empty concerns")
+        self.assertEqual(wave.verdict_problems({**empty, "recheck": [{"file": "a.py", "line": 1, "status": "not fixed"}]}), [])
+        self.assertTrue(wave.verdict_problems({**empty, "verdict": "fail",
+                                               "recheck": [{"file": "a.py", "line": 1, "status": "not fixed"}]}))
+
 
 class Evidence(unittest.TestCase):
     """#135, the evidence gate: a blocking finding without cited evidence is the judge's opinion, not a
@@ -334,6 +347,13 @@ class Docs(unittest.TestCase):
         # the quote against the cited file, so an invented excerpt never survives a round
         text = (self.REPO / "templates" / "judge.md").read_text()
         self.assertIn("verifies the quote against the cited file", text)
+
+    def test_the_round_template_allows_the_honest_empty_concerns(self):
+        # #156: template and kernel agree — a round `concerns` may carry no finding at all when a
+        # previous nit stands: the recheck says `not fixed`, the nit is never reopened in findings
+        text = (self.REPO / "templates" / "judge-round.md").read_text()
+        self.assertIn("`findings: []`", text)
+        self.assertIn("never reopened", text)
 
     def test_the_guarantees_table_pins_the_evidence_gate(self):
         row = next(r for r in wave.GUARANTEES if "JUDGE-EVIDENCE" in r[2])
@@ -597,6 +617,33 @@ class Round(unittest.TestCase):
         seed_round(20, [{"file": "g.txt", "line": 1, "severity": "nit", "note": "the seeded fault"}], ["not fixed"])
         p = run_wave("judge", "20", "--since")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def seed_empty_concerns(self):
+        """#156: the round fixed the blocking finding, an earlier nit stands (never reopened) — the honest
+        verdict is `concerns` with no finding at all, justified by the `not fixed` in its recheck."""
+        f = seed_round(20, [{"file": "g.txt", "line": 1, "severity": "nit", "note": "the seeded fault"}], ["not fixed"])
+        body = json.loads(f.read_text())
+        body["verdict"] = "concerns"
+        body["findings"] = []
+        f.write_text(json.dumps(body))
+        return f
+
+    def test_a_round_concerns_with_an_empty_findings_is_accepted(self):
+        judge_pass(20, "concerns", severity="nit")  # the previous round's verdict: one nit, the only finding
+        push_new_commit("g2.txt")  # the fix round: the blocking work landed, the nit still stands
+        self.seed_empty_concerns()
+        p = run_wave("judge", "20", "--since")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("concerns", p.stdout)
+
+    def test_a_whole_diff_concerns_still_needs_a_finding(self):
+        judge_pass(20, "concerns", severity="nit")
+        body = json.loads(VERDICT.read_text())
+        body["findings"] = []  # whole mode has no recheck to justify an empty one
+        VERDICT.write_text(json.dumps(body))
+        p = run_wave("judge", "20")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("a concerns names at least one finding", p.stdout)
 
     def test_a_recheck_that_skips_a_previous_finding_is_refused_by_name(self):
         judge_pass(20, "concerns", severity="nit")

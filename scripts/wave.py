@@ -356,13 +356,19 @@ class Repo:
 
     def _load_cfg(self) -> None:
         """`.wave.json` as origin/<base> has it, the tree every worktree is cut from: the main checkout is
-        never worked in, so it falls behind. Its working-tree copy counts only when origin has none; the registry wins over both."""
+        never worked in, so it falls behind. Its working-tree copy counts only when origin has none; the
+        registry fills the keys the repo leaves out — but the gate is the repo's own declaration (#113): a
+        registry `gate` only stands when the repo declares none, or when the entry carries the `gate_explicit`
+        marker that `repos add --gate` writes (a conscious override, never a stale copy)."""
         ok, text = self.git_ok(["show", f"origin/{self.base}:.wave.json"])
         try:
             self.remote_cfg: dict | None = json.loads(text) if ok else None
         except json.JSONDecodeError as e:
             raise SystemExit(f"{self.slug}: origin/{self.base}:.wave.json is not valid JSON ({e}): fix it on {self.base}")
         self.cfg = {**(self.remote_cfg if ok else self.local_cfg or {}), **self.entry}
+        declared = (self.remote_cfg if ok else self.local_cfg or {}).get("gate")
+        if self.entry.get("gate") and declared and not self.entry.get("gate_explicit"):
+            self.cfg["gate"] = declared  # the repo's declaration wins over a stale registry gate (#113)
         where = [f"origin/{self.base}:.wave.json" if ok else "working tree .wave.json" if self.local_cfg is not None else "",
                  f"registry ({', '.join(sorted(self.entry))})" if self.entry else ""]
         self.cfg_source = " + ".join(w for w in where if w) or "none (defaults)"
@@ -448,6 +454,14 @@ class Repo:
 
     def gate(self) -> list[str]:
         return [c for c, _ in self.gate_sources()]
+
+    def gate_origin(self) -> str:
+        """Where the gate in use was declared: the repo's own `.wave.json`, a registry entry's explicit
+        `--gate` override (#113), CI, or the manifest — `facts` and `dispatch`'s header name it."""
+        if self.cfg.get("gate"):
+            return "registry" if self.entry.get("gate_explicit") and self.entry.get("gate") else ".wave.json"
+        src = self.gate_sources()[0][1] if self.gate_sources() else ""
+        return "CI" if src in ("run:", "uses:") else "manifest" if src == "manifest" else "none"
 
     def gate_sources(self) -> list[tuple[str, str]]:
         """(command, source): source is `config` (.wave.json or the registry), `run:` or `uses:` (CI), or `manifest`."""
@@ -2187,6 +2201,7 @@ def cmd_repos(default: Repo | None, a):
                 entry[k] = getattr(a, k)
         if a.gate:
             entry["gate"] = a.gate
+            entry["gate_explicit"] = True  # #113: the marker — only an explicit --gate overrides the repo's .wave.json
         if a.protected:
             entry["protected"] = a.protected
         save_registry(reg)
@@ -2224,7 +2239,7 @@ def cmd_facts(default: Repo | None, a):
     repos = [Repo.get(s) for s in a.slugs] if a.slugs else [default] if default else []
     for r in repos:
         print(json.dumps({"slug": r.slug, "root": str(r.root), "account": r.account or "(active)", "base": r.base,
-                          "config_source": r.cfg_source, "gate": r.gate(), "gate_sources": dict(r.gate_sources()), "protected": r.protected, "codegraph": r.has_codegraph(),
+                          "config_source": r.cfg_source, "gate": r.gate(), "gate_origin": r.gate_origin(), "gate_sources": dict(r.gate_sources()), "protected": r.protected, "codegraph": r.has_codegraph(),
                           "profile": r.profile(),
                           "worktree_example": str(r.worktree(1)), "handoffs": str(r.handoffs)}, indent=2))
 
@@ -2459,6 +2474,7 @@ def cmd_dispatch(default: Repo | None, a):
                     excl_path.write_text(text + ("\n" if text and not text.endswith("\n") else "") + "\n".join(missing) + "\n")
             note_wave(repo.slug, branch)  # the roster `agents --bars` counts (#148): extends while the wave is open, replaced once it has landed
         print(f"{key(repo, n)}: {branch} -> {wt}\n    prompt: {path}   (base origin/{repo.base} = {sha})")
+        print(f"    gate: {' && '.join(repo.gate())} (from {repo.gate_origin()})")
         print(f"    {size_note(size, zone)}")
         if zone_estimate(size) > zone:  # a warning, never a refusal: the budget ceiling stays the only hard brake
             print(f"    ! context estimate ~{zone_estimate(size)} tokens is over the zone of {zone} — a crude "
@@ -2666,10 +2682,19 @@ def bad_ref(where: str, i: int, f) -> str | None:
     return None
 
 
+def recheck_justifies_empty(v) -> bool:
+    """#156: a round `concerns` may name no finding at all — a previous nit is never reopened, so when the
+    delta fixed the blocking finding while an earlier nit stands, `findings: []` plus the standing `not
+    fixed` in `recheck` is the honest verdict, and the recheck entry is the finding it refuses to restate."""
+    rc = v.get("recheck")
+    return isinstance(rc, list) and any(isinstance(r, dict) and r.get("status") == "not fixed" for r in rc)
+
+
 def verdict_problems(v) -> list[str]:
     """What disqualifies `v` as a judge verdict: the enum, a full 40-hex sha, findings that cite file and a 1-based
-    line, an `evidence` kind inside the enum and a `quote` that is a quoted line when present; fail and concerns
-    must name at least one finding. A `recheck` present in any verdict is format-checked here; whether a round
+    line, an `evidence` kind inside the enum and a `quote` that is a quoted line when present; a `fail` must name at
+    least one finding, and a `concerns` too — except a round's empty one a `not fixed` in `recheck` justifies (#156).
+    A `recheck` present in any verdict is format-checked here; whether a round
     verdict must carry one is `round_problems`, judged after staleness. Extra keys are tolerated. Whether a
     blocking finding's evidence is good enough is not a schema question — that is `judge_check`'s gate."""
     if not isinstance(v, dict):
@@ -2702,7 +2727,8 @@ def verdict_problems(v) -> list[str]:
                 bad.append(f"findings[{i}].quote must be the excerpt of the file the finding cites")
             elif "scope" in f and not isinstance(f.get("scope"), bool):
                 bad.append(f"findings[{i}].scope must be a boolean when present")
-        if v.get("verdict") in ("fail", "concerns") and not fs:
+        if v.get("verdict") in ("fail", "concerns") and not fs \
+                and not (v.get("verdict") == "concerns" and recheck_justifies_empty(v)):
             bad.append(f"a {v.get('verdict')} names at least one finding")
     rc = v.get("recheck")
     if rc is not None:
@@ -2995,8 +3021,13 @@ def judge_check(repo: Repo, n: int, head_sha: str, round_: bool = False, body: s
     # a concern the implementing agent cannot resolve (an item outside the Done when) is the owner's call,
     # never a fix round (#119): scope-only when the verdict carries findings and every one of them is scope
     scope_only = v["verdict"] == "concerns" and bool(v["findings"]) and all(f.get("scope") is True for f in v["findings"])
-    detail = (f"pass at {head_sha[:7]}" if v["verdict"] == "pass"
-              else f"concerns at {head_sha[:7]}: {nits} nit(s) only, not blocking — the owner reads them in {path.name}")
+    if v["verdict"] == "pass":
+        detail = f"pass at {head_sha[:7]}"
+    elif not v["findings"]:  # #156: a previous nit stands, and a previous nit is never reopened
+        detail = (f"concerns at {head_sha[:7]}: no new finding — a previous nit stands (recheck: not fixed), "
+                  f"the owner reads it in {path.name}")
+    else:
+        detail = f"concerns at {head_sha[:7]}: {nits} nit(s) only, not blocking — the owner reads them in {path.name}"
     return {"flag": None, "detail": detail, "verdict": v["verdict"], "head_sha": head_sha, "findings": v["findings"],
             "nits": nits, "scope_only": scope_only}
 
@@ -3118,7 +3149,9 @@ def cmd_judge(default: Repo | None, a):
             print(render_round_prompt(repo, n, n_issue, prev, sha, patch))
         jc = judge_check(repo, n, sha, round_=a.since, body=pr.get("body") or "")
         if jc["flag"] is None:
-            fresh = "fresh" if jc["verdict"] == "pass" else f"fresh ({jc['nits']} nit(s) only, not blocking — the owner reads them in the verdict file)"
+            fresh = "fresh" if jc["verdict"] == "pass" else \
+                (f"fresh ({jc['nits']} nit(s) only, not blocking — the owner reads them in the verdict file)" if jc["findings"]
+                 else "fresh (no new finding — a previous nit stands, the owner reads it in the verdict file)")
             print(f"  verdict {jc['verdict']} at {sha[:7]} — {fresh}; `merge` re-checks the sha before merging")
             if jc.get("scope_only"):
                 print("  scope-only concerns — not a fix round: the implementing agent cannot un-ask a scope question. "
@@ -4547,6 +4580,13 @@ def cmd_doctor(default: Repo | None, a) -> None:
                            "the proposal above is what `wave init --yes` would write for it — answer it first" if first_run else
                            "no gate found; the repo answered init without one — `wave init --again` re-proposes, "
                            "`wave repos add . --gate ...` declares one", True))
+        reg_gate, declared = r.entry.get("gate"), (r.remote_cfg if r.remote_cfg is not None else r.local_cfg or {}).get("gate")
+        if isinstance(reg_gate, list) and reg_gate and isinstance(declared, list) and declared \
+                and reg_gate != declared and not r.entry.get("gate_explicit"):
+            checks.append(("the registry gate is the repo's own declaration", False,
+                           f"the registry runs `{' && '.join(reg_gate)}`, `.wave.json` declares `{' && '.join(declared)}` — "
+                           f"agents get the repo's declaration; remove `gate` from the registry entry in {REGISTRY}, "
+                           "or re-run `wave repos add . --gate ...` to override it on purpose", True))
         if first_run:
             checks.append(("first run confirmed (init)", False, "nothing accepted yet — the proposal above", False))
         for action in r.ci_gate()[1]:
@@ -5337,6 +5377,7 @@ GUARANTEES = [
     ("epics scans the registry's repos in parallel and its stderr skip lines still leave one per repo in alphabetical slug order after the phase, whatever order the reads finished in; find_checkouts' walk is cached per search path per process, so two lookups (misses included) run `git remote get-url origin` once, and a checkout `clone_repo` creates is still found (the cache drops)", "cmd_epics, scan_checkouts <- find_checkouts, clone_repo", "tests/test_perf.py: skip slugs alphabetical under a reversed-completion fake; two lookups and two not-cloned misses walk the search path once", True),
     ("next, agents and verify read in parallel without re-asking GitHub: candidates warm one `open_prs` per repo before their blocked_by reads; agents ask the PR states once BEFORE its pool and print rows sorted by issue; blocked_by and parent call the paginated endpoint directly — one gh call per issue — and an endpoint GitHub answers `not found` for is asked once per repo and process, while any other gh failure stays absent/unknown as before", "candidates, agent_rows <- cmd_agents, blocked_by, parent", "tests/test_perf.py: one open-PR query per repo; one `gh pr list` warms the agents pool and the rows print sorted by issue; one gh call per issue and zero after the not-found answer (FAKE_GH_NO_DEPS)", True),
     ("#139: the `quote` a blocking finding cites is grounded — `judge_check` re-reads the cited file at the verdict's head (read-only `git show head:file`, never the working tree, never cached between judge and merge) and refuses with JUDGE-EVIDENCE — 'quote not found in the cited file' — when the quote is not a substring of it after the one normalization (runs of whitespace collapse to a single space — spaces, tabs, newlines, at the ends too; case, punctuation and the words are compared exactly) or when the file does not exist at that head; the quote's distance from the cited line is the judge's contract, never a mechanical one; nits are never grounded", "judge_check -> quote_problems <- cmd_judge, cmd_merge", "JUDGE-EVIDENCE[quote not found in the cited file]; tests/test_judge.py (QuoteGrounding, Docs)", True),
+    ("an agent's gate is what the repo declares in origin/<base>'s `.wave.json` (#113): a `gate` in the registry entry is only a fallback for a repo that declares none, and the one override is the `gate_explicit` marker `wave repos add . --gate ...` writes — doctor ✗s a registry gate that differs from the repo's, naming both gates and the fix, `facts` carries `gate_origin`, and dispatch's header names where the gate came from", "Repo._load_cfg, cmd_repos add, cmd_doctor, cmd_facts, cmd_dispatch", "tests/test_gate_origin.py: the stale registry gate loses to .wave.json; the marked override stands; doctor ✗s the difference and names the fix", True),
 ]
 
 
