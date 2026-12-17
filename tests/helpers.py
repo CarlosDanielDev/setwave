@@ -102,7 +102,7 @@ def sandbox() -> Path:
 
 
 ONE, TWO = TMP / "one", TMP / "two"
-PAGES = TMP / "p"
+PAGES = TMP / "pages"  # not "p": tests/test_progress_bar.py builds its seat fixture there
 
 
 def pages_repo() -> None:

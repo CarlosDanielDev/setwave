@@ -9,7 +9,7 @@ import unittest
 
 from helpers import TMP, judge_pass, pages_repo, run_wave, wave
 
-HANDOFFS = TMP / "p-handoffs"
+HANDOFFS = TMP / "pages-handoffs"
 RANGE_3 = "origin/gh-pages...origin/pages-index"  # diff flavour: the merge-base cut
 RANGE_2 = "origin/gh-pages..origin/pages-index"  # log flavour: the set cut
 
