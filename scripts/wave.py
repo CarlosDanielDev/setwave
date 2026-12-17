@@ -2891,6 +2891,34 @@ def reality_note(reality: dict) -> str:
     return reality["grade"] + (f" — {hits}" if hits else "")
 
 
+def _normalize_ws(text: str) -> str:
+    """#139: the whole normalization whitelist, in one line — every run of whitespace (spaces, tabs,
+    newlines, at the ends too) collapses to a single space. Nothing else is normalized: case,
+    punctuation and the words themselves are compared exactly, never folded."""
+    return " ".join(text.split())
+
+
+def quote_problems(repo: Repo, findings: list, head: str) -> list[str]:
+    """#139, the quote half of the evidence gate: the `quote` a blocking finding cites must appear in the
+    cited file at the verdict's head, as a substring after the `_normalize_ws` whitelist (read-only
+    `git show head:file` from the repo the verdict certifies — never the working tree, re-read at every
+    check, never cached). Divergent, or a file the head does not have, is one problem per finding, refused
+    JUDGE-EVIDENCE ("quote not found in the cited file"), never demoted. Presence only — how close the
+    match sits to the cited line is the judge's contract, not a mechanical one ("na linha ou perto dela"):
+    the tamper-evident half is that the excerpt exists in the file, not where. Nits are never grounded
+    (#139 out of scope); they ride to the owner as written."""
+    bad = []
+    for f in findings:
+        if f["severity"] != "blocking" or not f.get("quote"):
+            continue
+        ok, content = repo.git_ok(["show", f"{head}:{f['file']}"])
+        if ok and _normalize_ws(f["quote"]) in _normalize_ws(content):
+            continue
+        why = "the cited file is not in the verdict's head" if not ok else "quote not found in the cited file"
+        bad.append(f"{f['file']}:{f['line']} ({why})")
+    return bad
+
+
 def judge_check(repo: Repo, n: int, head_sha: str, round_: bool = False, body: str = "") -> dict:
     """The judge's verdict for PR `n`, re-validated by the kernel: `flag` is None only when a schema-valid verdict
     says `pass` at exactly `head_sha` with a certified, fake-done-free patch; anything else is one of the six
@@ -2920,6 +2948,17 @@ def judge_check(repo: Repo, n: int, head_sha: str, round_: bool = False, body: s
         return {"flag": "JUDGE-EVIDENCE",
                 "detail": (f"blocking finding without evidence: {where} — a blocking claim carries `evidence` "
                            "`verified` or `executed` and the `quote` (file:line + the excerpt) it stands on; "
+                           "refused, never demoted: judge again with the evidence in hand"),
+                "verdict": v["verdict"], "head_sha": v["head_sha"], "findings": v["findings"]}
+    # #139: the quote is the tamper-evident half of the gate — a blocking finding whose quote is not found
+    # in the cited file at the verdict's head (or whose file the head does not have) is refused exactly like
+    # an unevidenced one, so an invented excerpt is mechanically indistinguishable from none at all
+    ungrounded = quote_problems(repo, v["findings"], v["head_sha"])
+    if ungrounded:
+        return {"flag": "JUDGE-EVIDENCE",
+                "detail": (f"blocking finding whose quote does not ground: {'; '.join(ungrounded)} — the `quote` "
+                           "must appear in the cited file at the verdict's head (read read-only; runs of whitespace "
+                           "are normalized, case and punctuation are not): quote not found in the cited file — "
                            "refused, never demoted: judge again with the evidence in hand"),
                 "verdict": v["verdict"], "head_sha": v["head_sha"], "findings": v["findings"]}
     blocking = [f for f in v["findings"] if f["severity"] == "blocking"]
@@ -5297,6 +5336,7 @@ GUARANTEES = [
     ("verify reads its PRs through a pool capped at DATA_WORKERS, and each PR's fetch overlaps its gh reads, yet every row, the `--json` shape and the exit code stay exactly the serial command's — nothing prints from a thread", "cmd_verify, verify_one", "tests/test_perf.py: reversed completion order still prints in the selection's order; the worker cap held; the exit code is the serial one", True),
     ("epics scans the registry's repos in parallel and its stderr skip lines still leave one per repo in alphabetical slug order after the phase, whatever order the reads finished in; find_checkouts' walk is cached per search path per process, so two lookups (misses included) run `git remote get-url origin` once, and a checkout `clone_repo` creates is still found (the cache drops)", "cmd_epics, scan_checkouts <- find_checkouts, clone_repo", "tests/test_perf.py: skip slugs alphabetical under a reversed-completion fake; two lookups and two not-cloned misses walk the search path once", True),
     ("next, agents and verify read in parallel without re-asking GitHub: candidates warm one `open_prs` per repo before their blocked_by reads; agents ask the PR states once BEFORE its pool and print rows sorted by issue; blocked_by and parent call the paginated endpoint directly — one gh call per issue — and an endpoint GitHub answers `not found` for is asked once per repo and process, while any other gh failure stays absent/unknown as before", "candidates, agent_rows <- cmd_agents, blocked_by, parent", "tests/test_perf.py: one open-PR query per repo; one `gh pr list` warms the agents pool and the rows print sorted by issue; one gh call per issue and zero after the not-found answer (FAKE_GH_NO_DEPS)", True),
+    ("#139: the `quote` a blocking finding cites is grounded — `judge_check` re-reads the cited file at the verdict's head (read-only `git show head:file`, never the working tree, never cached between judge and merge) and refuses with JUDGE-EVIDENCE — 'quote not found in the cited file' — when the quote is not a substring of it after the one normalization (runs of whitespace collapse to a single space — spaces, tabs, newlines, at the ends too; case, punctuation and the words are compared exactly) or when the file does not exist at that head; the quote's distance from the cited line is the judge's contract, never a mechanical one; nits are never grounded", "judge_check -> quote_problems <- cmd_judge, cmd_merge", "JUDGE-EVIDENCE[quote not found in the cited file]; tests/test_judge.py (QuoteGrounding, Docs)", True),
 ]
 
 
