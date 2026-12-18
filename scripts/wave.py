@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import hashlib
+import io
 import json
 import os
 import re
@@ -2238,10 +2239,12 @@ def cmd_repos(default: Repo | None, a):
 def cmd_facts(default: Repo | None, a):
     repos = [Repo.get(s) for s in a.slugs] if a.slugs else [default] if default else []
     for r in repos:
+        design = design_gate_facts(r)  # only a repo that declares `design_gate` carries the key (#179)
         print(json.dumps({"slug": r.slug, "root": str(r.root), "account": r.account or "(active)", "base": r.base,
                           "config_source": r.cfg_source, "gate": r.gate(), "gate_origin": r.gate_origin(), "gate_sources": dict(r.gate_sources()), "protected": r.protected, "codegraph": r.has_codegraph(),
                           "profile": r.profile(),
-                          "worktree_example": str(r.worktree(1)), "handoffs": str(r.handoffs)}, indent=2))
+                          "worktree_example": str(r.worktree(1)), "handoffs": str(r.handoffs),
+                          **({"design_gate": design} if design else {})}, indent=2))
 
 
 def cmd_next(default: Repo | None, a):
@@ -2581,6 +2584,114 @@ def classify_checks(repo: Repo, checks_error: bool, checks: dict) -> tuple[str |
     return None, bad
 
 
+# ---------------------------------------------------------------- design gate hook (#179)
+# ADR 0001, option A: the setdesign plugin owns the design checks and the contract
+# (setdesign/docs/GATE-CONTRACT.md); setwave only calls it. The repo opts in with `design_gate` in `.wave.json`
+# (the directory setdesign is installed in); without the field none of this runs. There is no design logic
+# here: setwave hands over the issue, its labels, the changed paths and a tree of the PR head, then reads one
+# JSON line and an exit code. It knows one label, because the owner's `interface` label is what makes the gate
+# binding: only then is a gate that cannot answer (not installed, exit 127/2, no JSON) red.
+DESIGN_LABEL = "interface"
+DESIGN_SCRIPT = Path("scripts") / "design_gate.py"
+DESIGN_GREEN = ("pass", "skipped")
+DESIGN_TIMEOUT = 600
+
+
+def design_gate_plugin(repo: Repo) -> tuple[Path | None, str | None]:
+    """(directory, None) as `.wave.json` declares it, (None, None) when the repo declares none, and (None, why)
+    when the declaration is not a path."""
+    raw = repo.cfg.get("design_gate")
+    if raw is None:
+        return None, None
+    if not isinstance(raw, str) or not raw.strip():
+        return None, f"`design_gate` must be the directory setdesign is installed in — `{raw}` is not"
+    return Path(raw).expanduser(), None
+
+
+def design_gate_facts(repo: Repo) -> dict | None:
+    """What `facts` says about the hook: absent when the repo declares none, else where it points and whether
+    the plugin is really there — a declared but missing plugin is accused here, not on the first interface PR."""
+    plugin, problem = design_gate_plugin(repo)
+    if plugin is None and problem is None:
+        return None
+    if plugin is not None and not (plugin / DESIGN_SCRIPT).is_file():
+        problem = f"plugin missing: {plugin / DESIGN_SCRIPT} does not exist — install setdesign there or fix `design_gate` in .wave.json"
+    return {"plugin": str(plugin) if plugin else None, "present": problem is None, "problem": problem}
+
+
+def design_gate_run(repo: Repo, n: int, labels: list[str], files: list[str], head: str) -> dict | None:
+    """The gate's answer for PR head `head` of issue #n, or None when there is nothing to say. Without the
+    `interface` label the call is advisory (a contract warning may come back, nothing can fail); with it the
+    answer binds: `red` is true unless the gate said pass/skipped with exit 0."""
+    plugin, problem = design_gate_plugin(repo)
+    if plugin is None and problem is None:
+        return None
+    labeled = DESIGN_LABEL in {l.lower() for l in labels}
+    script = plugin / DESIGN_SCRIPT if plugin else None
+
+    def red(status: str, why: str, rc: int | None = None) -> dict:
+        return {"status": status, "exit": rc, "triggered": True, "checks": [], "warnings": [], "error": why, "red": True}
+
+    if problem or not script.is_file():
+        if not labeled:
+            return None
+        return red("plugin_missing", problem or f"setdesign not found: {script} does not exist — install it there or fix `design_gate` in .wave.json")
+    with tempfile.TemporaryDirectory(prefix="wave-design-") as tmp:
+        tree = Path(tmp) / "tree"
+        tree.mkdir()
+        diff = Path(tmp) / "diff.txt"
+        diff.write_text("".join(f + "\n" for f in files))
+        arch = subprocess.run(["git", "archive", "--format=tar", f"origin/{head}"], cwd=repo.root, env=repo.env, capture_output=True)
+        if arch.returncode != 0:
+            return red("error", f"could not export origin/{head} for the gate: {arch.stderr.decode(errors='replace').strip()}") if labeled else None
+        with tarfile.open(fileobj=io.BytesIO(arch.stdout)) as tf:
+            tf.extractall(tree, filter="data") if hasattr(tarfile, "data_filter") else tf.extractall(tree)
+        cmd = [sys.executable, str(script), "--issue", str(n), "--labels", ",".join(labels), "--diff", str(diff),
+               "--target", str(tree), "--plugin", str(plugin)]
+        try:
+            p = subprocess.run(cmd, cwd=tree, env=repo.env, capture_output=True, text=True, timeout=DESIGN_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return red("error", f"the design gate could not run: {e}") if labeled else None
+    data = None
+    lines = [l for l in p.stdout.splitlines() if l.strip()]
+    try:
+        data = json.loads(lines[-1]) if lines else None
+    except json.JSONDecodeError:
+        pass
+    if not isinstance(data, dict) or data.get("schema") != 1:
+        if not labeled:
+            return None
+        tail = " ".join((p.stdout + p.stderr).split())[-300:]
+        return red("error", f"the design gate gave no schema-1 JSON line (exit {p.returncode}): {tail or 'no output'}", p.returncode)
+    out = {"status": str(data.get("status", "error")), "exit": p.returncode, "triggered": bool(data.get("triggered")),
+           "checks": [c for c in data.get("checks", []) if isinstance(c, dict)],
+           "warnings": [w for w in data.get("warnings", []) if isinstance(w, str)], "red": False}
+    if data.get("error"):
+        out["error"] = str(data["error"])
+    if labeled:
+        out["red"] = p.returncode != 0 or out["status"] not in DESIGN_GREEN
+        append_log({"at": now_iso(), "cmd": "design-gate", "repo": repo.slug, "issue": n, "head": head, "status": out["status"],
+                    "exit": p.returncode, "checks": [{k: c.get(k) for k in ("name", "exit", "evidence")} for c in out["checks"]],
+                    **({"error": out["error"]} if out.get("error") else {})})
+    elif not out["warnings"]:
+        return None
+    return out
+
+
+def design_gate_flags(r: dict) -> list[str]:
+    """The `verify` flags of a result's design gate: DESIGN-GATE for a red answer (the failing checks with
+    their evidence), DESIGN-WARN for contract warnings. Empty when the gate never spoke."""
+    d = r.get("design_gate")
+    if not d:
+        return []
+    flags = []
+    if d["red"]:
+        bad = [f"{c.get('name')}: {c.get('evidence') or 'exit ' + str(c.get('exit'))}" for c in d["checks"] if c.get("exit") not in (0, None)]
+        flags.append(f"DESIGN-GATE[{d['status']}{'; ' + d['error'] if d.get('error') else ''}{'; ' + ' | '.join(bad) if bad else ''}]")
+    flags += [f"DESIGN-WARN[{w}]" for w in d["warnings"]]
+    return flags
+
+
 def verify_one(repo: Repo, pr: dict, epic_nodes: dict | None = None) -> dict:
     head = pr["headRefName"]
     base = pr_base(repo, pr)  # the PR's own base for every scan below (#143); never the default branch
@@ -2639,9 +2750,12 @@ def verify_one(repo: Repo, pr: dict, epic_nodes: dict | None = None) -> dict:
     closes_only_in_commit = own if not n_issue and any((s, n) == (repo.slug, own) for _, _, s, n in refs) else None
     # the Done-when ledger: what the PR declares done, against the issue it closes (or its branch names)
     ledger = None
+    issue_labels: list[str] = []
     if own:
         try:
-            issue_body = repo.issue(own).get("body") or ""
+            own_issue = repo.issue(own)
+            issue_body = own_issue.get("body") or ""
+            issue_labels = [l["name"] for l in own_issue.get("labels", [])]
         except SystemExit as e:
             ledger = {"flag": "LEDGER-MISMATCH", "detail": f"cannot read #{own} to compare with: {str(e).strip().splitlines()[-1]}"}
         else:
@@ -2653,16 +2767,18 @@ def verify_one(repo: Repo, pr: dict, epic_nodes: dict | None = None) -> dict:
         dirty = bool(repo.git(["status", "--porcelain"], cwd=wt).strip())
         ok, unpushed = repo.git_ok(["log", "--oneline", "@{u}.."], cwd=wt)
         wt_state = {"dirty": dirty, "unpushed": bool(unpushed.strip()) if ok else None}
+    design = design_gate_run(repo, own, issue_labels, touched_files, head) if own else None  # None: no hook, nothing to say (#179)
     ok = (not attribution and not touched and not bad and pr.get("mergeable") != "CONFLICTING" and not contradictions
           and not (wt_state and (wt_state["dirty"] or wt_state["unpushed"])) and not closes_other and not closes_only_in_commit
-          and not ledger and not version_bumps and not checks_error)
-    return {"repo": repo.slug, "pr": pr["number"], "issue": n_issue, "head": head, "attribution": attribution,
+          and not ledger and not version_bumps and not checks_error and not (design and design["red"]))
+    return {**{"repo": repo.slug, "pr": pr["number"], "issue": n_issue, "head": head, "attribution": attribution,
             "protected_touched": touched, "checks_not_green": bad, "checks_error": checks_error, "no_ci": no_ci,
             "ok_beyond_ci": ok,
             "mergeable": pr.get("mergeable"),
             "worktree": wt_state, "notify_issues": siblings, "contradictions": contradictions,
             "closes_other": closes_other, "closes_only_in_commit": closes_only_in_commit, "ledger": ledger,
-            "version_bumps": version_bumps, "ledger_issue": own, "ok": ok and not no_ci}
+            "version_bumps": version_bumps, "ledger_issue": own, "ok": ok and not no_ci},
+            **({"design_gate": design} if design else {})}
 
 
 VERDICTS = ("pass", "fail", "concerns")
@@ -3210,6 +3326,7 @@ def cmd_verify(default: Repo | None, a):
             if r["version_bumps"]: flags.append("VERSION-OUTSIDE-RELEASE[" + "; ".join(r["version_bumps"])
                                                 + " — the version moves only in a Release PR (a title starting with `Release`)]")
             if r["ledger"]: flags.append(f"{r['ledger']['flag']}[{r['ledger']['detail']}]")
+            flags += design_gate_flags(r)
             print(f"{r['repo']}#{r['pr']:<5} issue #{r['issue'] or '?':<5} {'OK    ' if r['ok'] else 'NOT OK'} {' '.join(flags)}")
             if r["closes_other"]:
                 print("        merging would close those issues too. Reword the body; a pushed commit cannot be reworded without a"
