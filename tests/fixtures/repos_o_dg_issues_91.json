@@ -1,0 +1,17 @@
+{
+  "id": 9091,
+  "number": 91,
+  "title": "A screen",
+  "state": "open",
+  "body": "Plain issue.\n\n## Done when\n\n- [ ] it works \u2014 prova: `true` \u2014 owner: implementer\n",
+  "labels": [
+    {
+      "name": "story"
+    },
+    {
+      "name": "interface"
+    }
+  ],
+  "html_url": "https://github.com/o/dg/issues/91",
+  "repository_url": "https://api.github.com/repos/o/dg"
+}

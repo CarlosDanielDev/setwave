@@ -165,6 +165,8 @@ Known limits outside Claude Code: progress milestones go to `../<repo>-handoffs/
 
 `protected`: paths a PR must not touch (`verify` fails if it does). `serial`: paths where two PRs cannot land in one batch — a migrations list, a generated index, a version file — because a textual merge cannot see an index collision; `order` flags them to land one after the other in `blocked_by` order.
 
+`design_gate` (optional): the directory the [setdesign](https://github.com/CarlosDanielDev/setdesign) plugin is installed in. With it, `verify` (and `merge`, which re-runs it) calls `scripts/design_gate.py` of that plugin for a PR whose issue has the `interface` label, and a gate that fails, is not installed, exits 127/2 or answers no JSON line turns the verdict into NOT OK with `DESIGN-GATE[...]` and the checks' evidence (also in the run log, `cmd: design-gate`). The contract is setdesign's `docs/GATE-CONTRACT.md`; setwave carries the hook and no design logic. Without the field nothing changes, and an issue without the label runs exactly as before; at most the gate's own `DESIGN-WARN[...]` appears (a UI file in the diff, no label) and never blocks. `wave facts` prints `design_gate` with `present: false` and the reason when the plugin is not there.
+
 - The gate is read from the CI workflow (`run:` lines), or from the manifest (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `Package.swift`, or a `Makefile` with `test`/`check`/`lint`/`ci` targets). Steps that are GitHub *actions* are not seen yet ([#3](https://github.com/CarlosDanielDev/setwave/issues/3)); declare those.
 
 ## Profiles — the repo's own orchestration
