@@ -1,0 +1,14 @@
+{
+  "id": 9093,
+  "number": 93,
+  "title": "A stylesheet touch",
+  "state": "open",
+  "body": "Plain issue.\n\n## Done when\n\n- [ ] it works \u2014 prova: `true` \u2014 owner: implementer\n",
+  "labels": [
+    {
+      "name": "story"
+    }
+  ],
+  "html_url": "https://github.com/o/dg/issues/93",
+  "repository_url": "https://api.github.com/repos/o/dg"
+}
