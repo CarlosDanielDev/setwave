@@ -84,7 +84,9 @@ A silent milestone is a gap: if more than ~10 minutes pass without crossing one 
 
 ## 5. Entrega
 
-`git add <só seus arquivos>`; commit em inglês, imperativo, no estilo do log (`git log --oneline -15`), com `Closes #{{N}}` no corpo; `git push -u origin {{BRANCH}}`; `gh pr create --base {{BASE}} --title "<uma frase em inglês dizendo o que muda>" --body-file <arquivo>`. Corpo: o que mudou e por quê; ADR em três frases; premissas erradas da issue; saída do gate; mutation-check antes/depois; e o **ledger** — uma seção com o heading exato `## Done when` (no início da linha, nenhuma variante) e a lista da issue copiada verbatim, todos os itens, na ordem, cada um marcado:
+**Antes de commitar/abrir o PR: rode `/simplify` no diff da branch** (`git diff origin/{{BASE}}...HEAD`), aplique o que ele achar (reuso, qualidade, eficiência), rode o gate de novo e commite as correções. Skill `/simplify` indisponível no host: não bloqueia — declare o skip na seção abaixo.
+
+`git add <só seus arquivos>`; commit em inglês, imperativo, no estilo do log (`git log --oneline -15`), com `Closes #{{N}}` no corpo; `git push -u origin {{BRANCH}}`; `gh pr create --base {{BASE}} --title "<uma frase em inglês dizendo o que muda>" --body-file <arquivo>`. Corpo: o que mudou e por quê; ADR em três frases; premissas erradas da issue; saída do gate; mutation-check antes/depois; a seção **`## Simplify`** (heading exato; o que o `/simplify` mudou, ou `no findings`, ou `skipped: /simplify unavailable — <motivo>`); e o **ledger** — uma seção com o heading exato `## Done when` (no início da linha, nenhuma variante) e a lista da issue copiada verbatim, todos os itens, na ordem, cada um marcado:
 
 ```markdown
 ## Done when
@@ -94,7 +96,7 @@ A silent milestone is a gap: if more than ~10 minutes pass without crossing one 
 - [ ] ~~<item fora, texto da issue>~~ — dropped: <motivo>
 ```
 
-`verify` recusa o PR sem ele (`LEDGER-MISSING`) ou com itens que não batem com a issue (`LEDGER-MISMATCH`); `merge` aplica o ledger na issue, e o próximo agente recebe só o que falta. Depois de abrir o PR: `python3 {{WAVE}} verify {{REPO}}#<PR>` — corrija o corpo (`gh pr edit <PR> --body-file <arquivo>`) até nenhum `LEDGER-*` sobrar. Sem atribuição de IA.
+`verify` recusa o PR sem `## Simplify` (`SIMPLIFY-MISSING`/`SIMPLIFY-EMPTY`) e sem o ledger (`LEDGER-MISSING`) ou com itens que não batem com a issue (`LEDGER-MISMATCH`); `merge` aplica o ledger na issue, e o próximo agente recebe só o que falta. Depois de abrir o PR: `python3 {{WAVE}} verify {{REPO}}#<PR>` — corrija o corpo (`gh pr edit <PR> --body-file <arquivo>`) até nenhum `LEDGER-*` ou `SIMPLIFY-*` sobrar. Sem atribuição de IA.
 
 ## 6. Antes de chamar de pronto — auditoria do próprio diff
 

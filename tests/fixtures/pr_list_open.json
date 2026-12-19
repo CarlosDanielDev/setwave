@@ -4,7 +4,7 @@
     "title": "PR 20",
     "headRefName": "feat/4-x",
     "baseRefName": "main",
-    "body": "Adds g.txt.\n\nCloses #4\n\n## Done when\n\n- [x] g.txt exists\n- [x] the gate passes\n",
+    "body": "Adds g.txt.\n\nCloses #4\n\n## Done when\n\n- [x] g.txt exists\n- [x] the gate passes\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/r/pull/20"
   },
@@ -13,7 +13,7 @@
     "title": "PR 21",
     "headRefName": "feat/3-y",
     "baseRefName": "main",
-    "body": "Fixes #3",
+    "body": "Fixes #3\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/r/pull/21"
   },
@@ -22,7 +22,7 @@
     "title": "PR 11",
     "headRefName": "t/a",
     "baseRefName": "main",
-    "body": "Line one becomes a.",
+    "body": "Line one becomes a.\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/r/pull/11"
   },
@@ -31,7 +31,7 @@
     "title": "PR 12",
     "headRefName": "t/b",
     "baseRefName": "main",
-    "body": "Line one becomes b.",
+    "body": "Line one becomes b.\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/r/pull/12"
   },
@@ -40,7 +40,7 @@
     "title": "PR 13",
     "headRefName": "t/c",
     "baseRefName": "main",
-    "body": "Adds a serial file.\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
+    "body": "Adds a serial file.\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/r/pull/13"
   },
@@ -49,7 +49,7 @@
     "title": "PR 22",
     "headRefName": "t/c",
     "baseRefName": "main",
-    "body": "Closes #1",
+    "body": "Closes #1\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/r/pull/22"
   },
@@ -58,7 +58,7 @@
     "title": "PR 23",
     "headRefName": "t/locked",
     "baseRefName": "main",
-    "body": "Touches a protected path.",
+    "body": "Touches a protected path.\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/r/pull/23"
   },
@@ -67,7 +67,7 @@
     "title": "PR 24",
     "headRefName": "t/trailer",
     "baseRefName": "main",
-    "body": "A clean body; the trailer is in the commit.",
+    "body": "A clean body; the trailer is in the commit.\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/r/pull/24"
   },
@@ -76,7 +76,7 @@
     "title": "PR 25",
     "headRefName": "t/sem-a",
     "baseRefName": "main",
-    "body": "Pins 25 rows at 120x30.",
+    "body": "Pins 25 rows at 120x30.\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/r/pull/25"
   },
@@ -85,7 +85,7 @@
     "title": "PR 26",
     "headRefName": "t/sem-b",
     "baseRefName": "main",
-    "body": "A notice row above the body.",
+    "body": "A notice row above the body.\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/r/pull/26"
   },
@@ -94,7 +94,7 @@
     "title": "PR 27",
     "headRefName": "feat/50-other",
     "baseRefName": "main",
-    "body": "Adds o.txt.\n\nCloses #50",
+    "body": "Adds o.txt.\n\nCloses #50\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/r/pull/27"
   },
@@ -103,7 +103,7 @@
     "title": "PR 28",
     "headRefName": "feat/51-commit-only",
     "baseRefName": "main",
-    "body": "Adds p.txt.",
+    "body": "Adds p.txt.\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/r/pull/28"
   },
@@ -112,7 +112,7 @@
     "title": "PR 29",
     "headRefName": "feat/52-both",
     "baseRefName": "main",
-    "body": "Adds q.txt.\n\nCloses #52\n\n## Done when\n\n- [x] q.txt exists\n",
+    "body": "Adds q.txt.\n\nCloses #52\n\n## Done when\n\n- [x] q.txt exists\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/r/pull/29"
   },
@@ -121,7 +121,7 @@
     "title": "PR 30",
     "headRefName": "feat/52-both",
     "baseRefName": "main",
-    "body": "Adds q.txt.\n\nCloses #52\n\nAlso fixes: o/r#61, which nobody meant to close.",
+    "body": "Adds q.txt.\n\nCloses #52\n\nAlso fixes: o/r#61, which nobody meant to close.\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/r/pull/30"
   },
@@ -130,7 +130,7 @@
     "title": "PR 31",
     "headRefName": "feat/4-x",
     "baseRefName": "main",
-    "body": "Adds g.txt, and says nothing of what is done.\n\nCloses #4",
+    "body": "Adds g.txt, and says nothing of what is done.\n\nCloses #4\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/r/pull/31"
   },
@@ -139,7 +139,7 @@
     "title": "PR 32",
     "headRefName": "feat/4-x",
     "baseRefName": "main",
-    "body": "Adds g.txt.\n\nCloses #4\n\n## Done when\n\n- [x] g.txt exists\n- [x] the gate passes too\n",
+    "body": "Adds g.txt.\n\nCloses #4\n\n## Done when\n\n- [x] g.txt exists\n- [x] the gate passes too\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/r/pull/32"
   },
@@ -148,7 +148,7 @@
     "title": "PR 33",
     "headRefName": "feat/4-x",
     "baseRefName": "main",
-    "body": "Adds g.txt.\n\nCloses #4\n\n## Ledger — Done when\n\n- [x] g.txt exists\n- [x] the gate passes\n",
+    "body": "Adds g.txt.\n\nCloses #4\n\n## Ledger — Done when\n\n- [x] g.txt exists\n- [x] the gate passes\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/r/pull/33"
   },
@@ -157,7 +157,7 @@
     "title": "PR 34",
     "headRefName": "feat/53-partial",
     "baseRefName": "main",
-    "body": "Adds p53.txt.\n\nCloses #53\n\n## Done when\n\n- [x] p53.txt exists — owner: implementer\n- [ ] ~~docs updated — owner: implementer~~ — dropped: there are no docs yet\n- [ ] benchmarks — owner: implementer — not done: needs a quiet machine\n\n## Gate\n\nall green\n",
+    "body": "Adds p53.txt.\n\nCloses #53\n\n## Done when\n\n- [x] p53.txt exists — owner: implementer\n- [ ] ~~docs updated — owner: implementer~~ — dropped: there are no docs yet\n- [ ] benchmarks — owner: implementer — not done: needs a quiet machine\n\n## Gate\n\nall green\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/r/pull/34"
   },
@@ -166,7 +166,7 @@
     "title": "PR 35",
     "headRefName": "t/version",
     "baseRefName": "main",
-    "body": "Bumps the manifest version outside a release.",
+    "body": "Bumps the manifest version outside a release.\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/r/pull/35"
   },
@@ -175,8 +175,44 @@
     "title": "Release 9.9.9: the same bump, as a release",
     "headRefName": "t/version",
     "baseRefName": "main",
-    "body": "The same branch, opened as a release PR.",
+    "body": "The same branch, opened as a release PR.\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/r/pull/36"
+  },
+  {
+    "number": 137,
+    "title": "PR 20",
+    "headRefName": "feat/4-x",
+    "baseRefName": "main",
+    "body": "Adds g.txt.\n\nCloses #4\n\n## Done when\n\n- [x] g.txt exists\n- [x] the gate passes\n",
+    "mergeable": "MERGEABLE",
+    "url": "https://github.com/o/r/pull/37"
+  },
+  {
+    "number": 138,
+    "title": "PR 20",
+    "headRefName": "feat/4-x",
+    "baseRefName": "main",
+    "body": "Adds g.txt.\n\nCloses #4\n\n## Done when\n\n- [x] g.txt exists\n- [x] the gate passes\n\n## Simplify\n\nskipped: the /simplify skill is unavailable in this host\n",
+    "mergeable": "MERGEABLE",
+    "url": "https://github.com/o/r/pull/38"
+  },
+  {
+    "number": 139,
+    "title": "PR 20",
+    "headRefName": "feat/4-x",
+    "baseRefName": "main",
+    "body": "Adds g.txt.\n\nCloses #4\n\n## Done when\n\n- [x] g.txt exists\n- [x] the gate passes\n\n## Simplify\n\n",
+    "mergeable": "MERGEABLE",
+    "url": "https://github.com/o/r/pull/39"
+  },
+  {
+    "number": 140,
+    "title": "PR 20",
+    "headRefName": "feat/4-x",
+    "baseRefName": "main",
+    "body": "Adds g.txt.\n\nCloses #4\n\n## Done when\n\n- [x] g.txt exists\n- [x] the gate passes\n\n## Simplify\n\nno findings\n",
+    "mergeable": "MERGEABLE",
+    "url": "https://github.com/o/r/pull/40"
   }
 ]

@@ -74,7 +74,7 @@ def repo_with(plugin: Path | None = PLUGIN) -> "wave.Repo":
 
 
 def pr(n: int, branch: str) -> dict:
-    return {"number": n, "headRefName": branch, "baseRefName": "main", "body": f"## Done when\n\n- [ ] it works — prova: `true` — owner: implementer\n\nCloses #{n}", "title": "t", "mergeable": "MERGEABLE"}
+    return {"number": n, "headRefName": branch, "baseRefName": "main", "body": f"## Done when\n\n- [ ] it works — prova: `true` — owner: implementer\n\nCloses #{n}\n\n## Simplify\n\nno findings\n", "title": "t", "mergeable": "MERGEABLE"}
 
 
 def set_mode(**mode):

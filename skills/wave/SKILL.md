@@ -63,6 +63,7 @@ Every conclusion the tool prints is the last line of a syllogism whose premises 
 - Never touch the main checkout or a worktree that is not yours. Evidence before assertion. Every guard mutation-checked.
 - Relay nothing you have not verified with `wave verify`.
 - Every PR body carries a `## Done when` ledger — the issue's list with `[x]`, `[ ] item — not done: why`, or `~~item~~ — dropped: reason`. `verify` refuses a PR without it or with items that differ from the issue (`LEDGER-MISSING` / `LEDGER-MISMATCH`): send the agent back to fix its PR body, nobody else edits it. `merge` applies it to the issue; `wave tick <issue> --done <item> --strike <item> --why <reason>` is the same step by hand when `merge` says it could not.
+- Every PR body carries a `## Simplify` section — what `/simplify` changed on the branch diff, `no findings`, or `skipped: /simplify unavailable`; `verify` refuses it missing or empty (`SIMPLIFY-MISSING`, `SIMPLIFY-EMPTY`).
 
 ## What an issue must look like
 
