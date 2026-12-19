@@ -100,7 +100,18 @@
   <div class="wrap narrow">
 
     <article class="entry latest">
-      <div class="meta"><span class="ver">0.12.1</span><time datetime="2026-12-17">2026-12-17</time><span class="tag">Latest</span></div>
+      <div class="meta"><span class="ver">0.12.2</span><time datetime="2026-12-19">2026-12-19</time><span class="tag">Latest</span></div>
+      <h2>Simplify before every PR, setdesign in the loop</h2>
+      <ul>
+        <li><b>Simplify</b> — the agent runs <code>/simplify</code> on its diff before <code>gh pr create</code>; every PR body carries a <code>## Simplify</code> section and <code>wave verify</code> refuses one without it (an explicit <code>skipped:</code> is accepted) (#181).</li>
+        <li><b>Design gate</b> — an optional <code>design_gate</code> in <code>.wave.json</code>: <code>verify</code> and <code>merge</code> run the setdesign gate on <code>interface</code> issues, output unchanged otherwise; <code>wave facts</code> reports it (#179).</li>
+        <li>762 tests, 138 guarantees (129 pinned).</li>
+      </ul>
+      <a class="rel" href="https://github.com/CarlosDanielDev/setwave/releases/tag/v0.12.2">Release notes ↗</a>
+    </article>
+
+    <article class="entry">
+      <div class="meta"><span class="ver">0.12.1</span><time datetime="2026-12-17">2026-12-17</time></div>
       <h2>Guards, planning and judge fixes</h2>
       <ul>
         <li><b>Guards</b> — <code>git clean</code> refused even with split or long <code>--force</code> flags (#170).</li>
