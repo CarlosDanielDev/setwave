@@ -70,16 +70,24 @@ class VerifyParallel(unittest.TestCase):
         real = wave.verify_one
         lock = threading.Lock()
         state = {"done": [], "inflight": 0, "peak": 0}
-        delay = {20: 0.30, 21: 0.25, 11: 0.10, 12: 0.20}  # two workers: 21 then 20 finish before their juniors
+        # completion order forced by events, not by sleeps: 21 first, then 20, 11, 12 (the reverse of the selection
+        # inside each pair); a timeout keeps a broken pool from hanging the suite, and the asserts below then fail
+        finished = {n: threading.Event() for n in (20, 21, 11, 12)}
+        after = {20: 21, 11: 20, 12: 11}
 
         def slow(repo, pr, nodes=None):
+            n = pr["number"]
             with lock:
                 state["inflight"] += 1
                 state["peak"] = max(state["peak"], state["inflight"])
-            time.sleep(delay[pr["number"]])
+            if n in after:
+                finished[after[n]].wait(timeout=5)
+            else:
+                time.sleep(0.05)  # 21 holds its worker long enough for 20 to be in flight beside it
             with lock:
                 state["inflight"] -= 1
-                state["done"].append(pr["number"])
+                state["done"].append(n)
+            finished[n].set()
             return real(repo, pr, nodes)
 
         out = io.StringIO()
