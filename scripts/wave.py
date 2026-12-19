@@ -1317,6 +1317,31 @@ def ledger_check(pr_body: str, issue_body: str) -> tuple[str, str] | None:
     return ("LEDGER-MISMATCH", "; ".join([f"missing: {k}" for k in missing] + [f"extra: {k}" for k in extra]) or "same items, another order")
 
 
+SIMPLIFY = re.compile(r"^## Simplify[ \t]*$")
+NEAR_SIMPLIFY = re.compile(r"^#{1,6} .*simplify", re.I)
+SIMPLIFY_SKIP = re.compile(r"skipped\b", re.I)
+
+
+def simplify_check(pr_body: str) -> tuple[str, str] | None:
+    """None when the PR body has a `## Simplify` section with something in it: what /simplify changed, "no findings",
+    or an explicit `skipped: ...` (the skill is unavailable); else (flag, what is wrong). Same shape as the ledger's."""
+    lines = pr_body.splitlines()
+    start = next((i for i, l in enumerate(lines) if SIMPLIFY.match(l)), None)
+    if start is None:
+        near = next((l.strip() for l in lines if NEAR_SIMPLIFY.match(l)), None)
+        return ("SIMPLIFY-MISSING", (f"the heading must be exactly `## Simplify`, found `{near}`" if near else "no `## Simplify` section")
+                + ": run /simplify on the branch diff, apply its fixes, re-run the gate, and say here what changed, `no findings`, or `skipped: /simplify unavailable`")
+    section = []
+    for l in lines[start + 1:]:
+        if HEADING.match(l):
+            break
+        section.append(l)
+    text = "\n".join(section).strip()
+    if not text:
+        return ("SIMPLIFY-EMPTY", "`## Simplify` is empty: say what /simplify changed, `no findings`, or `skipped: /simplify unavailable`")
+    return None
+
+
 def tick_body(body: str, done: list[str], strike: list[tuple[str, str]]) -> str:
     """`body` with the named open items ticked (`- [x]`) or struck (`- [ ] ~~item~~ — dropped: why`); an item is named
     by its 1-based index or its text (whitespace normalised). Only those lines change, and only if still open: every
@@ -2761,6 +2786,8 @@ def verify_one(repo: Repo, pr: dict, epic_nodes: dict | None = None) -> dict:
         else:
             hit = ledger_check(body, issue_body)
             ledger = {"flag": hit[0], "detail": hit[1]} if hit else None
+    hit = simplify_check(body)  # every PR carries what /simplify found, or says it was skipped (#181)
+    simplify = {"flag": hit[0], "detail": hit[1]} if hit else None
     wt = repo.worktree(n_issue) if n_issue else None
     wt_state = None
     if wt and wt.exists():
@@ -2770,13 +2797,13 @@ def verify_one(repo: Repo, pr: dict, epic_nodes: dict | None = None) -> dict:
     design = design_gate_run(repo, own, issue_labels, touched_files, head) if own else None  # None: no hook, nothing to say (#179)
     ok = (not attribution and not touched and not bad and pr.get("mergeable") != "CONFLICTING" and not contradictions
           and not (wt_state and (wt_state["dirty"] or wt_state["unpushed"])) and not closes_other and not closes_only_in_commit
-          and not ledger and not version_bumps and not checks_error and not (design and design["red"]))
+          and not ledger and not simplify and not version_bumps and not checks_error and not (design and design["red"]))
     return {**{"repo": repo.slug, "pr": pr["number"], "issue": n_issue, "head": head, "attribution": attribution,
             "protected_touched": touched, "checks_not_green": bad, "checks_error": checks_error, "no_ci": no_ci,
             "ok_beyond_ci": ok,
             "mergeable": pr.get("mergeable"),
             "worktree": wt_state, "notify_issues": siblings, "contradictions": contradictions,
-            "closes_other": closes_other, "closes_only_in_commit": closes_only_in_commit, "ledger": ledger,
+            "closes_other": closes_other, "closes_only_in_commit": closes_only_in_commit, "ledger": ledger, "simplify": simplify,
             "version_bumps": version_bumps, "ledger_issue": own, "ok": ok and not no_ci},
             **({"design_gate": design} if design else {})}
 
@@ -3326,6 +3353,7 @@ def cmd_verify(default: Repo | None, a):
             if r["version_bumps"]: flags.append("VERSION-OUTSIDE-RELEASE[" + "; ".join(r["version_bumps"])
                                                 + " — the version moves only in a Release PR (a title starting with `Release`)]")
             if r["ledger"]: flags.append(f"{r['ledger']['flag']}[{r['ledger']['detail']}]")
+            if r.get("simplify"): flags.append(f"{r['simplify']['flag']}[{r['simplify']['detail']}]")
             flags += design_gate_flags(r)
             print(f"{r['repo']}#{r['pr']:<5} issue #{r['issue'] or '?':<5} {'OK    ' if r['ok'] else 'NOT OK'} {' '.join(flags)}")
             if r["closes_other"]:
@@ -3688,7 +3716,7 @@ def cmd_merge(default: Repo | None, a):
             print(f"{key(repo, n)}: not an open PR any more. Stopping."); sys.exit(2)
         v = verify_one(repo, pr)
         if not v["ok"] and not (a.no_ci and v["no_ci"] and v["ok_beyond_ci"]) and not a.force:
-            print(f"{key(repo, n)}: verify says NOT OK — attribution={v['attribution']} protected={v['protected_touched']} ci={v['checks_not_green']} contradictions={v['contradictions']} closes_other={v['closes_other']} closes_only_in_commit={v['closes_only_in_commit']} ledger={v['ledger']} version_bumps={v['version_bumps']} worktree={v['worktree']}. Not merging."
+            print(f"{key(repo, n)}: verify says NOT OK — attribution={v['attribution']} protected={v['protected_touched']} ci={v['checks_not_green']} contradictions={v['contradictions']} closes_other={v['closes_other']} closes_only_in_commit={v['closes_only_in_commit']} ledger={v['ledger']} simplify={v['simplify']} version_bumps={v['version_bumps']} worktree={v['worktree']}. Not merging."
                   + (f" It conflicts with {repo.base}: run `wave resolve` on PR {key(repo, n)}, then rerun merge from here." if v["mergeable"] == "CONFLICTING" else "")
                   + (" — NO-CI: " + no_ci_reason(repo.base) + "; pass --no-ci to proceed" if v["no_ci"] else ""))
             if v["no_ci"]:
@@ -5541,6 +5569,7 @@ GUARANTEES = [
     ("verify refuses a PR whose own issue is closed only by a commit message", "verify_one (+ cmd_merge)", "NO-CLOSES-IN-BODY[#N ...]", True),
     ("verify refuses a PR that changes the version line of .claude-plugin/*.json whose title does not start with `Release` — the bump is the owner's release ritual, one PR of its own", "verify_one (+ cmd_merge)", "VERSION-OUTSIDE-RELEASE[.claude-plugin/plugin.json: \"version\": \"9.9.9\" — ...]", True),
     ("verify refuses a PR without a `## Done when` ledger, or whose items differ from its issue's", "verify_one -> ledger_check (+ cmd_merge)", "LEDGER-MISSING[...] / LEDGER-MISMATCH[...] / ISSUE-NO-DONE-WHEN[...]", True),
+    ("verify refuses a PR without a `## Simplify` section (what /simplify changed, `no findings`, or an explicit `skipped:`), the same pattern as the ledger", "verify_one -> simplify_check (+ cmd_merge)", "SIMPLIFY-MISSING[...] / SIMPLIFY-EMPTY[...]", True),
     ("merge applies the PR's ledger to its issue after the merge, in one comment, and reopens it while an item is open", "cmd_merge -> apply_ledger -> tick_issue", "ledger applied from PR #N: X done, Y dropped, Z remain", True),
     ("release refuses a dirty tree, a version not above the last tag, a checkout whose .wave.json `serial` lists no .claude-plugin manifest, a malformed version and an existing release branch — each with a named code", "cmd_release", "RELEASE-DIRTY-TREE / RELEASE-VERSION-NOT-NEWER / RELEASE-WRONG-WORKSPACE / RELEASE-BAD-VERSION / RELEASE-BRANCH-EXISTS", True),
     ("release prepares and stops: branch, bump commit, PR — it never merges, tags or publishes, and the owner's checkout returns to its branch (RELEASE-INCOMPLETE keeps the bump and names the recovery)", "cmd_release", "the PR url and the owner's remaining steps (merge, tag, gh release create)", True),

@@ -4,7 +4,7 @@
     "title": "PR 40",
     "headRefName": "pages-index",
     "baseRefName": "gh-pages",
-    "body": "Updates the index page.",
+    "body": "Updates the index page.\n\n## Simplify\n\nno findings\n",
     "mergeable": "MERGEABLE",
     "url": "https://github.com/o/p/pull/40"
   }
