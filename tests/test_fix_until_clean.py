@@ -185,6 +185,79 @@ class RoundCap(unittest.TestCase):
         self.assertIn("guard still broken on round 3", p.stdout)
         self.assertEqual(DELTA.read_text(), delta_before, "capped round must not overwrite the certified delta")
 
+    def reach_cap_then_push_fourth(self) -> str:
+        """Rounds 1..3 each end on a standing blocker; round 3 reports JUDGE-ROUND-CAP; then a 4th commit is pushed."""
+        prev = None
+        for rnd in (1, 2, 3):
+            sha, quote = push_fix()
+            p = run_wave("judge", "20") if rnd == 1 else run_wave("judge", "20", "--since")
+            f = blocking_finding(quote, f"guard still broken on round {rnd}")
+            if prev is None:
+                write_verdict("fail", sha, HANDOFFS / "judge-20.patch", [f])
+            else:
+                write_verdict("fail", sha, DELTA, [f], previous=[prev],
+                              recheck=[{"file": "fix_loop.txt", "line": 1, "status": "not fixed"}])
+            prev = f
+        p = run_wave("judge", "20")
+        self.assertIn("JUDGE-ROUND-CAP", p.stdout, p.stdout)
+        self.assertEqual(json.loads(ROUNDS.read_text())["round"], 3)
+        push_fix()
+        return prev["note"]
+
+    def test_plain_judge_on_a_fourth_head_cannot_reset_the_round_cap(self):
+        note = self.reach_cap_then_push_fourth()
+        rounds_before = ROUNDS.read_text()
+        p = run_wave("judge", "20", "--since")
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("JUDGE-ROUND-CAP", p.stdout)
+
+        p = run_wave("judge", "20")  # plain, no --since: must not restart the count at round 1
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("JUDGE-ROUND-CAP", p.stdout)
+        self.assertIn("Unresolved report", p.stdout)
+        self.assertIn(note, p.stdout)
+        self.assertEqual(ROUNDS.read_text(), rounds_before, "the capped round state survives a plain judge")
+
+        p = run_wave("judge", "20", "--since")
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("JUDGE-ROUND-CAP", p.stdout)
+        self.assertNotIn("round 1 of 3", p.stdout.lower())
+        self.assertNotIn("round 2 of 3", p.stdout.lower())
+
+        p = run_wave("spawn", "--judge", "20", "--dry-run")
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("JUDGE-ROUND-CAP", p.stdout + p.stderr)
+        self.assertEqual(ROUNDS.read_text(), rounds_before)
+
+    def test_raising_max_rounds_lets_the_owner_continue_past_the_cap(self):
+        self.reach_cap_then_push_fourth()
+        p = run_wave("judge", "20", "--since", "--max-rounds", "4")
+        self.assertIn("round 4 of 4", p.stdout.lower(), p.stdout)
+        self.assertEqual(json.loads(ROUNDS.read_text())["round"], 4)
+
+    def test_clean_final_round_then_new_head_starts_a_fresh_whole_diff_round(self):
+        prev = None
+        for rnd in (1, 2):
+            sha, quote = push_fix()
+            run_wave("judge", "20") if rnd == 1 else run_wave("judge", "20", "--since")
+            f = blocking_finding(quote, f"blocker {rnd}")
+            if prev is None:
+                write_verdict("fail", sha, HANDOFFS / "judge-20.patch", [f])
+            else:
+                write_verdict("fail", sha, DELTA, [f], previous=[prev],
+                              recheck=[{"file": "fix_loop.txt", "line": 1, "status": "not fixed"}])
+            prev = f
+        sha3, _ = push_fix()
+        run_wave("judge", "20", "--since")
+        write_verdict("pass", sha3, DELTA, [], previous=[prev],
+                      recheck=[{"file": "fix_loop.txt", "line": 1, "status": "fixed"}])
+        p = run_wave("judge", "20")
+        self.assertEqual(p.returncode, 0, p.stdout)
+        push_fix()
+        p = run_wave("judge", "20")
+        self.assertNotIn("JUDGE-ROUND-CAP", p.stdout, p.stdout)
+        self.assertEqual(json.loads(ROUNDS.read_text())["round"], 1)
+
     def test_clean_convergence_on_round_two_exits_zero_without_cap_warning(self):
         sha1, q1 = push_fix()
         run_wave("judge", "20")

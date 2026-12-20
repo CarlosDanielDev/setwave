@@ -3223,6 +3223,12 @@ def plan_judge_round(repo: Repo, n: int, sha: str, since: bool, prev_sha: str | 
             "state": {"round": 1, "max_rounds": max_rounds, "heads": [sha]}}
 
 
+def verdict_blocks(v: dict) -> bool:
+    """A verdict that still blocks the merge: `fail`, or any `blocking` finding (nits never block)."""
+    return v.get("verdict") == "fail" or any(isinstance(f, dict) and f.get("severity") == "blocking"
+                                             for f in v.get("findings") or [])
+
+
 def format_unresolved_report(repo: Repo, n: int, verdict: dict, round_num: int, max_rounds: int, sha: str) -> str:
     """Structured termination report when autonomous fix-until-clean hits the round cap with blockers remaining."""
     findings = verdict.get("findings") or []
@@ -3324,6 +3330,13 @@ def judge_cut(repo: Repo, n: int, since: bool, max_rounds: int = MAX_JUDGE_ROUND
         patch = repo.handoffs / f"judge-{n}.patch"
         side = Path(f"{patch}.sha")
         old_anchor = _read_anchor(side)
+        rounds = read_judge_rounds(repo, n)
+        if (sha not in rounds["heads"] and len(rounds["heads"]) >= max_rounds
+                and isinstance(old_verdict, dict) and verdict_blocks(old_verdict)):
+            # a plain re-cut on a new head after the cap would restart the count at round 1 and let the
+            # autonomous loop run past it: refuse like `--since` does, and keep the round state as it is
+            return {"error": format_unresolved_report(repo, n, old_verdict, len(rounds["heads"]), max_rounds, sha),
+                    "cap_reached": True, "round": len(rounds["heads"]), "max_rounds": max_rounds}
         base = f"origin/{pr_base(repo, pr)}"  # the PR's own base, not the default branch (#143)
         patch.write_text(repo.git(["diff", f"{base}...{head}"]))  # base...head is by construction the diff of the files the PR touches
         files = repo.git(["diff", "--name-only", f"{base}...{head}"]).split()
