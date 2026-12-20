@@ -3176,6 +3176,77 @@ def judge_check(repo: Repo, n: int, head_sha: str, round_: bool = False, body: s
 
 
 JUDGE_TOOLS = "Read, Grep, Glob, Write"  # the one place the judge's tool surface is named in code (agents/judge.md carries it to the host)
+MAX_JUDGE_ROUNDS = 3  # autonomous fix-until-clean round cap: stop at 3 and report unresolved blockers, never claim done
+
+
+def judge_rounds_path(repo: Repo, n: int) -> Path:
+    return repo.handoffs / f"judge-{n}.rounds.json"
+
+
+def read_judge_rounds(repo: Repo, n: int) -> dict:
+    path = judge_rounds_path(repo, n)
+    if path.exists():
+        try:
+            d = json.loads(path.read_text())
+            if isinstance(d, dict) and isinstance(d.get("heads"), list):
+                return {"round": int(d.get("round") or len(d["heads"])),
+                        "max_rounds": int(d.get("max_rounds") or MAX_JUDGE_ROUNDS),
+                        "heads": [h for h in d["heads"] if isinstance(h, str)]}
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            pass
+    return {"round": 0, "max_rounds": MAX_JUDGE_ROUNDS, "heads": []}
+
+
+def plan_judge_round(repo: Repo, n: int, sha: str, since: bool, prev_sha: str | None = None,
+                     max_rounds: int = MAX_JUDGE_ROUNDS, keep_round: bool = False) -> dict:
+    """Compute the next round state without mutating disk. Idempotent on an already-recorded head; a --since round
+    whose prev_sha is not in the recorded heads starts a fresh cycle at round 1 -> 2; past max_rounds refuses."""
+    heads = list(read_judge_rounds(repo, n)["heads"])
+    if since:
+        if sha in heads:
+            return {"capped": False, "round": heads.index(sha) + 1,
+                    "state": {"round": len(heads), "max_rounds": max_rounds, "heads": heads}}
+        if not prev_sha or prev_sha not in heads:
+            heads = [prev_sha] if prev_sha else []
+        prev_round = len(heads) or 1
+        next_round = prev_round + 1
+        if next_round > max_rounds:
+            return {"capped": True, "round": prev_round,
+                    "state": {"round": prev_round, "max_rounds": max_rounds, "heads": heads}}
+        new_heads = heads + [sha]
+        return {"capped": False, "round": next_round,
+                "state": {"round": next_round, "max_rounds": max_rounds, "heads": new_heads}}
+    if sha in heads and keep_round:
+        return {"capped": False, "round": len(heads),
+                "state": {"round": len(heads), "max_rounds": max_rounds, "heads": heads}}
+    return {"capped": False, "round": 1,
+            "state": {"round": 1, "max_rounds": max_rounds, "heads": [sha]}}
+
+
+def verdict_blocks(v: dict) -> bool:
+    """A verdict that still blocks the merge: `fail`, or any `blocking` finding (nits never block)."""
+    return v.get("verdict") == "fail" or any(isinstance(f, dict) and f.get("severity") == "blocking"
+                                             for f in v.get("findings") or [])
+
+
+def format_unresolved_report(repo: Repo, n: int, verdict: dict, round_num: int, max_rounds: int, sha: str) -> str:
+    """Structured termination report when autonomous fix-until-clean hits the round cap with blockers remaining."""
+    findings = verdict.get("findings") or []
+    blockers = [f for f in findings if f.get("severity") == "blocking"] or findings
+    lines = [
+        f"  JUDGE-ROUND-CAP[round cap reached ({round_num}/{max_rounds}) at {sha[:7]}: autonomous fix-until-clean loop halted — do not claim done]",
+        f"  Unresolved report for {key(repo, n)} (rounds {round_num}/{max_rounds}, head {sha}):",
+    ]
+    if blockers:
+        for f in blockers:
+            ev = f.get("evidence") or "none"
+            q = f.get("quote")
+            tail = f" (evidence: {ev}" + (f"; quote: {q!r})" if q else ")")
+            lines.append(f"    - {f.get('file', '?')}:{f.get('line', '?')} [{f.get('severity', 'blocking')}] {f.get('note', '')}{tail}")
+    else:
+        lines.append("    - (no individual finding listed; previous verdict was fail)")
+    lines.append("  Action: stop autonomous fixes, never declare done, and hand these unresolved blocking findings to the owner.")
+    return "\n".join(lines)
 
 
 def issue_field(issue: int | None, issue_file: Path | None = None) -> str:
@@ -3195,7 +3266,8 @@ def render_judge_prompt(repo: Repo, n: int, issue: int | None, sha: str, patch: 
 
 
 def render_round_prompt(repo: Repo, n: int, issue: int | None, prev: dict, sha: str, delta: Path,
-                        issue_file: Path | None = None) -> str:
+                        issue_file: Path | None = None, round_num: int | None = None,
+                        max_rounds: int = MAX_JUDGE_ROUNDS) -> str:
     """templates/judge-round.md with the previous findings in it: the round re-judges the delta against them."""
     tpl = (TEMPLATES / "judge-round.md").read_text()
     findings = "\n".join(f"- `{f['file']}:{f['line']}` [{f['severity']}] {f['note']}" for f in prev["findings"]) or "- (the previous verdict named no findings)"
@@ -3203,14 +3275,18 @@ def render_round_prompt(repo: Repo, n: int, issue: int | None, prev: dict, sha: 
               "PREV_SHA": prev["head_sha"], "SHA": sha, "DELTA": str(delta),
               "PATCH_SHA": hashlib.sha256(delta.read_bytes()).hexdigest(),
               "REALITY": reality_note(judge_reality(delta.read_text())),
+              "ROUND": str(round_num if round_num is not None else 2),
+              "MAX_ROUNDS": str(max_rounds),
               "OUT": str(repo.handoffs / f"judge-{n}.json"), "PREV_FINDINGS": findings}
     return fill_template(tpl, fields)
 
 
-def judge_cut(repo: Repo, n: int, since: bool) -> dict:
+def judge_cut(repo: Repo, n: int, since: bool, max_rounds: int = MAX_JUDGE_ROUNDS) -> dict:
     """What `wave judge` and `wave spawn --judge` both do before any judge runs: write the scoped patch (the whole
     diff `origin/<base>...head`, or with `since` the delta `<previous head>..<head>`) and its cut anchor into the
     handoffs dir, and grade it with the reality scan. {"error": <the line to print>} when there is nothing to cut."""
+    if max_rounds < 1:
+        return {"error": f"{key(repo, n)}: --max-rounds must be at least 1 (got {max_rounds})"}
     pr = next((x for x in repo.open_prs() if x["number"] == n), None)
     if not pr:
         return {"error": f"{key(repo, n)}: no open PR with that number"}
@@ -3242,6 +3318,10 @@ def judge_cut(repo: Repo, n: int, since: bool) -> dict:
             # #145: the verdict on disk IS the round verdict this delta produced — re-cutting would write
             # diff(head, head), an empty delta, over the one it certified. Refuse and keep the evidence.
             return {"error": f"{key(repo, n)}: o veredito no disco já certifica este head ({sha[:7]}); rode `wave judge` sem `--since` para validar"}
+        round_info = plan_judge_round(repo, n, sha, since=True, prev_sha=prev["head_sha"], max_rounds=max_rounds)
+        if round_info["capped"]:
+            return {"error": format_unresolved_report(repo, n, prev, round_info["round"], max_rounds, sha),
+                    "cap_reached": True, "round": round_info["round"], "max_rounds": max_rounds}
         patch.write_text(repo.git(["diff", prev["head_sha"], sha]))  # the round judges <previous head>..<head>, nothing else
         files = repo.git(["diff", "--name-only", prev["head_sha"], sha]).split()
         ancestry = "" if repo.git_ok(["merge-base", "--is-ancestor", prev["head_sha"], sha])[0] \
@@ -3250,12 +3330,24 @@ def judge_cut(repo: Repo, n: int, since: bool) -> dict:
         patch = repo.handoffs / f"judge-{n}.patch"
         side = Path(f"{patch}.sha")
         old_anchor = _read_anchor(side)
+        rounds = read_judge_rounds(repo, n)
+        if (sha not in rounds["heads"] and len(rounds["heads"]) >= max_rounds
+                and isinstance(old_verdict, dict) and verdict_blocks(old_verdict)):
+            # a plain re-cut on a new head after the cap would restart the count at round 1 and let the
+            # autonomous loop run past it: refuse like `--since` does, and keep the round state as it is
+            return {"error": format_unresolved_report(repo, n, old_verdict, len(rounds["heads"]), max_rounds, sha),
+                    "cap_reached": True, "round": len(rounds["heads"]), "max_rounds": max_rounds}
         base = f"origin/{pr_base(repo, pr)}"  # the PR's own base, not the default branch (#143)
         patch.write_text(repo.git(["diff", f"{base}...{head}"]))  # base...head is by construction the diff of the files the PR touches
         files = repo.git(["diff", "--name-only", f"{base}...{head}"]).split()
+        keep = bool((isinstance(old_verdict, dict) and verdict_is_round(repo, n, old_verdict))
+                    or (repo.handoffs / f"judge-{n}.delta.patch").exists())
+        round_info = plan_judge_round(repo, n, sha, since=False, prev_sha=None, max_rounds=max_rounds, keep_round=keep)
     digest = hashlib.sha256(patch.read_bytes()).hexdigest()
     side.write_text(json.dumps({"head": sha, "patch_sha": digest}))  # the cut anchor (#108): what the patch was, at what head
+    judge_rounds_path(repo, n).write_text(json.dumps(round_info["state"]))
     return {"pr": pr, "sha": sha, "patch": patch, "digest": digest, "files": files, "prev": prev, "ancestry": ancestry,
+            "round": round_info["round"], "max_rounds": max_rounds,
             "issue": next((int(num) for _, num in CLOSES.findall(pr.get("body") or "")), None),
             "invalidated": isinstance(old_verdict, dict) and (old_verdict.get("head_sha") != sha
                                                               or bool(old_anchor and old_anchor.get("patch_sha") != digest)),
@@ -3271,7 +3363,8 @@ def cmd_judge(default: Repo | None, a):
     bad = 0
     for ref in a.prs:
         repo, n = parse_ref(ref, default)
-        cut = judge_cut(repo, n, a.since)
+        max_rounds = getattr(a, "max_rounds", MAX_JUDGE_ROUNDS)
+        cut = judge_cut(repo, n, a.since, max_rounds=max_rounds)
         if cut.get("error"):
             print(cut["error"])
             bad += 1
@@ -3289,7 +3382,8 @@ def cmd_judge(default: Repo | None, a):
             bad += 1
             continue
         if a.since:
-            print(render_round_prompt(repo, n, n_issue, prev, sha, patch))
+            print(render_round_prompt(repo, n, n_issue, prev, sha, patch,
+                                      round_num=cut["round"], max_rounds=cut["max_rounds"]))
         jc = judge_check(repo, n, sha, round_=a.since, body=pr.get("body") or "")
         if jc["flag"] is None:
             fresh = "fresh" if jc["verdict"] == "pass" else \
@@ -3301,6 +3395,9 @@ def cmd_judge(default: Repo | None, a):
                       "Take it to the owner: accept as is, or split what was never asked into a follow-up issue.")
         elif jc["flag"] in ("JUDGE-FAIL", "JUDGE-STALE", "JUDGE-PATCH-STALE"):
             print(f"  {jc['flag']}[{jc['detail']}]" + (" — judge again at this head" if jc["flag"] == "JUDGE-STALE" else ""))
+            if jc["flag"] == "JUDGE-FAIL" and cut["round"] >= cut["max_rounds"]:
+                print(format_unresolved_report(repo, n, {"head_sha": sha, "findings": jc.get("findings") or []},
+                                               cut["round"], cut["max_rounds"], sha))
         else:
             if (repo.handoffs / f"judge-{n}.json").exists():
                 print(f"  {jc['flag']}[{jc['detail']}]")  # a file is there and the kernel refused it: say why, by name
@@ -5465,7 +5562,8 @@ def cmd_spawn(default: Repo | None, a):
 
 def spawn_judge(default: Repo | None, a):
     repo, n = parse_ref(a.target, default)
-    cut = judge_cut(repo, n, a.since)
+    max_rounds = getattr(a, "max_rounds", MAX_JUDGE_ROUNDS)
+    cut = judge_cut(repo, n, a.since, max_rounds=max_rounds)
     if cut.get("error"):
         raise SystemExit(cut["error"])
     if cut["reality"]["grade"] == "BLOCKER":
@@ -5475,7 +5573,8 @@ def spawn_judge(default: Repo | None, a):
     if cut["issue"]:
         issue_file = repo.handoffs / f"judge-{n}.issue.md"
         issue_file.write_text(repo.issue(cut["issue"]).get("body") or "")  # the judge may have no gh: the body on disk
-    prompt = (render_round_prompt(repo, n, cut["issue"], cut["prev"], cut["sha"], cut["patch"], issue_file) if a.since
+    prompt = (render_round_prompt(repo, n, cut["issue"], cut["prev"], cut["sha"], cut["patch"], issue_file,
+                                  round_num=cut["round"], max_rounds=cut["max_rounds"]) if a.since
               else render_judge_prompt(repo, n, cut["issue"], cut["sha"], cut["patch"], cut["reality"], issue_file))
     out = repo.handoffs / f"judge-{n}.json"
     if r["spec"]["verdict"] != "file":
@@ -5507,6 +5606,9 @@ def spawn_judge(default: Repo | None, a):
         print(f"  verdict {jc['verdict']} at {cut['sha'][:7]} — valid, not blocking; `merge` re-checks the sha before merging")
         sys.exit(0)
     print(f"  {jc['flag']}[{jc['detail']}]")
+    if jc["flag"] == "JUDGE-FAIL" and cut["round"] >= cut["max_rounds"]:
+        print(format_unresolved_report(repo, n, {"head_sha": cut["sha"], "findings": jc.get("findings") or []},
+                                       cut["round"], cut["max_rounds"], cut["sha"]))
     sys.exit(1)
 
 
@@ -5583,6 +5685,7 @@ GUARANTEES = [
     ("no merge of a PR the judge failed, or where a blocking finding stands — nits and a nits-only concerns never refuse", "cmd_merge -> judge_check", "JUDGE-FAIL[verdict fail: <file:line, ...>]", True),
     ("no merge on a verdict whose head_sha is not the head being merged: any push invalidates the judgement", "cmd_merge -> judge_check", "JUDGE-STALE[the verdict is for abc1234, the head is def5678]", True),
     ("a judge round re-judges the delta against the previous findings — `judge <PR> --since` writes `judge-<PR>.delta.patch` (`<previous head>..<head>`) and the round prompt cites each earlier finding; only `fail` or a `blocking` finding refuses a merge, a `concerns` carrying nits alone never does", "judge_check + cmd_judge --since <- cmd_merge", "JUDGE-FAIL names the blocking finding; nits-only concerns is fresh with its nit count; the round prompt lists every previous finding", True),
+    ("autonomous judge/fix rounds are capped at 3 by default (`--max-rounds N`): past the cap, or when blocking findings still stand on the final round, `wave judge` and `wave spawn --judge` refuse with JUDGE-ROUND-CAP and print a structured unresolved report so the orchestrator halts instead of claiming done", "judge_cut, cmd_judge, spawn_judge -> plan_judge_round, format_unresolved_report", "JUDGE-ROUND-CAP[round cap reached (3/3)...] + unresolved blocking findings list", True),
     ("#108: a verdict never certifies a patch that is not the diff of the head it names — `wave judge` anchors the cut at cut time (the patch content's sha256 + the head, in `judge-<PR>.patch.sha`) and the verdict may carry the same `patch_sha`; `judge_check` refuses (`JUDGE-PATCH-STALE`) when the patch on disk is not the diff the verdict certified, not the patch the last cut wrote, or was cut at another head — the #107 hole (a push between cut and judgement let a round certify a head whose diff it never saw) is refused by the anchor, not by the head sha alone", "judge_check -> judge_patch_problems", "JUDGE-PATCH-STALE[...]; tests/test_judge.py::PatchStaleness; the mutation evidence lives in PR #136", True),
     ("tick changes only the open lines it names, every other byte kept; a body without `## Done when` is refused", "tick_body (cmd_tick, apply_ledger)", "exit 2: tick refused: ...", True),
     ("verify names sibling issues that cite files the PR touched", "verify_one --epic", "notify lines", False),
@@ -6014,7 +6117,7 @@ def main(argv=None):
     x.add_argument("--every", default="5m", metavar="N", help="watch poll interval: 45s | 5m | 1h | bare seconds (default 5m)")
     x = s.add_parser("prompt", help="print the agent prompt for one issue"); x.add_argument("issue"); x.add_argument("--parallel", type=int, default=4); x.add_argument("--budget", type=int, metavar="TOKENS", help="token ceiling the prompt carries (default: `budget` in .wave.json)")
     x = s.add_parser("verify", help="check PRs: attribution, protected paths, CI, mergeability, worktree"); x.add_argument("prs", nargs="*"); x.add_argument("--epic"); x.add_argument("--json", action="store_true")
-    x = s.add_parser("judge", help="write a PR's scoped patch for the judge agent, validate the verdict it writes (merge refuses without a pass at the head)"); x.add_argument("prs", nargs="+"); x.add_argument("--since", action="store_true", help="a round: read the previous judge-<PR>.json, write judge-<PR>.delta.patch (<previous head>..<head>) and print the round prompt with the previous findings in it")
+    x = s.add_parser("judge", help="write a PR's scoped patch for the judge agent, validate the verdict it writes (merge refuses without a pass at the head)"); x.add_argument("prs", nargs="+"); x.add_argument("--since", action="store_true", help="a round: read the previous judge-<PR>.json, write judge-<PR>.delta.patch (<previous head>..<head>) and print the round prompt with the previous findings in it"); x.add_argument("--max-rounds", type=int, default=MAX_JUDGE_ROUNDS, metavar="N", help=f"autonomous judge/fix round cap (default {MAX_JUDGE_ROUNDS}; refuses with JUDGE-ROUND-CAP past it)")
     x = s.add_parser("order", help="pairwise merge-tree -> merge order, per repo"); x.add_argument("prs", nargs="*"); x.add_argument("--epic"); x.add_argument("--json", action="store_true"); x.add_argument("--plan", help="write the approved delta (base sha + PR heads + order) to this file"); x.add_argument("--run-gate", action="store_true", help="run the repo's gate on the tree after each step of the chain, in a throwaway worktree: names the PR that turns it red")
     x = s.add_parser("merge", help="merge PRs in order, one at a time, CI green before each"); x.add_argument("prs", nargs="*"); x.add_argument("--yes", action="store_true"); x.add_argument("--plan", help="plan file from `order --plan`: refuses if the base or any PR head moved since"); x.add_argument("--force", action="store_true"); x.add_argument("--squash", action="store_true"); x.add_argument("--ci-timeout", type=int, default=1200); x.add_argument("--wait-base-ci", action="store_true"); x.add_argument("--no-ci", action="store_true", help="merge a PR with no CI at all — " + no_ci_reason())
     x = s.add_parser("resolve", help="merge the base into a conflicting PR's branch in its worktree, gate, push (never --force), comment; a conflict is left for you, then --continue"); x.add_argument("pr"); x.add_argument("--continue", dest="cont", action="store_true")
@@ -6034,7 +6137,7 @@ def main(argv=None):
     x = s.add_parser("providers", help="every agent CLI preset and custom provider: installed, version, the roles it resolves to and from where (config/auto)"); x.add_argument("--json", action="store_true")
     x = s.add_parser("spawn", help="run the implementer CLI headless in an issue's worktree on its dispatch prompt (exit code propagated); --judge <PR> runs the judge CLI and validates its verdict")
     x.add_argument("target", help="the issue (or with --judge, the PR)"); x.add_argument("--judge", action="store_true", help="target is a PR: render templates/judge.md (judge-round.md with --since), run the judge provider, exit 0 only on a valid non-blocking verdict")
-    x.add_argument("--since", action="store_true", help="with --judge: a round over the delta since the previous verdict"); x.add_argument("--provider", help="override the configured provider for this run"); x.add_argument("--model", help="override the model for this run")
+    x.add_argument("--since", action="store_true", help="with --judge: a round over the delta since the previous verdict"); x.add_argument("--max-rounds", type=int, default=MAX_JUDGE_ROUNDS, metavar="N", help=f"with --judge: autonomous judge/fix round cap (default {MAX_JUDGE_ROUNDS}; refuses with JUDGE-ROUND-CAP past it)"); x.add_argument("--provider", help="override the configured provider for this run"); x.add_argument("--model", help="override the model for this run")
     x.add_argument("--unsafe-implementer", action="store_true", help="accept an implementer CLI with no OS sandbox (claude, opencode, cursor-agent, custom): shell and edits pre-approved, the prompt is its only fence"); x.add_argument("--unsafe-judge", action="store_true", help="with --judge: accept a judge CLI with no read-only switch (opencode, cursor-agent, custom) — the prompt is its only barrier"); x.add_argument("--dry-run", action="store_true", help="print the argv and cwd, run nothing"); x.add_argument("--json", action="store_true", help="print the manifest {provider, model, argv, cwd, prompt}, run nothing"); x.add_argument("--timeout", type=int, metavar="SECONDS", help="stop the CLI after this long (exit 124); default none")
     x = s.add_parser("stats", help="what the log says: runs, durations, failures per command")
     x = s.add_parser("guarantees", help="every promise the plugin makes, where it is enforced, whether a test pins it"); x.add_argument("--json", action="store_true")
